@@ -84,9 +84,40 @@ def _resize_with_pad(img: np.ndarray, target_h: int, target_w: int) -> np.ndarra
     return resize_with_pad(img, target_h, target_w)
 
 
+def _crop_to_aspect_and_resize(img: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
+    """Center-crop to the target aspect ratio, then resize to (target_h, target_w).
+
+    Unlike ``center_crop`` (which always crops to a square) and ``pad`` (which
+    letterboxes), this fills the whole output frame with real pixels at the
+    requested aspect ratio.  Needed when the target is neither square nor the
+    source aspect — e.g. 640x480 (4:3) from a 1280x720 (16:9) sensor, where
+    ``center_crop`` would give 480x480 of content in an 80px-bordered frame and
+    ``pad`` would give 640x360 with bars top and bottom.
+
+    Cropping is horizontal for a wider-than-target source (full vertical FOV is
+    kept) and vertical for a taller one.  INTER_AREA area-averages on downscale
+    rather than point-sampling, which is what keeps a 1.5x reduction free of
+    aliased edges.
+    """
+    import cv2  # noqa: PLC0415
+
+    h, w = img.shape[:2]
+    target_ar = target_w / target_h
+    if w / h > target_ar:
+        crop_w, crop_h = int(round(h * target_ar)), h
+    else:
+        crop_w, crop_h = w, int(round(w / target_ar))
+    y0 = (h - crop_h) // 2
+    x0 = (w - crop_w) // 2
+    cropped = img[y0:y0 + crop_h, x0:x0 + crop_w]
+    interp = cv2.INTER_AREA if (crop_h > target_h or crop_w > target_w) else cv2.INTER_LINEAR
+    return cv2.resize(cropped, (target_w, target_h), interpolation=interp)
+
+
 _RESIZE_MODES = {
     "center_crop": _center_crop_and_resize,
     "pad": _resize_with_pad,
+    "crop_to_aspect": _crop_to_aspect_and_resize,
 }
 
 
