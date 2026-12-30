@@ -38,6 +38,7 @@ from pathlib import Path
 import numpy as np
 import yaml as _yaml
 
+from robots_realtime.robots.utils import interpolate_joints
 from robots_realtime.runtime.node import Node, NodeRole
 
 
@@ -78,6 +79,8 @@ class RobotNode(Node):
         name:      Node name on the bus.
         cmd_topic: Full topic to subscribe to for joint position commands.
                    If None the node runs in read-only mode.
+        home_joint_pos: Pose the TUI's [h] key drives to. Falls back to
+                   startup_joint_pos; homing is skipped when both are None.
         writer:    Optional Writer injected at construction for recording.
     """
 
@@ -99,6 +102,10 @@ class RobotNode(Node):
         # a custom list, or set `shutdown_joint_pos: null` to skip parking.
         shutdown_joint_pos: list[float] | None = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         shutdown_duration_s: float = 2.0,
+        # Pose the [h] key drives to mid-session. Defaults to startup_joint_pos
+        # so homing reproduces exactly what the node did on start.
+        home_joint_pos: list[float] | None = None,
+        home_duration_s: float = 3.0,
         ramp_duration_s: float = 1.5,
         resume_gap_s: float = 0.2,
         debug_trace: bool | str | None = None,
@@ -118,6 +125,12 @@ class RobotNode(Node):
         self._startup_duration_s = startup_duration_s
         self._shutdown_joint_pos = shutdown_joint_pos
         self._shutdown_duration_s = shutdown_duration_s
+        self._home_joint_pos = home_joint_pos
+        self._home_duration_s = home_duration_s
+        # True while home() interpolates on the control thread. step() must not
+        # command during that window or two sources drive the arm at once,
+        # which shows up as the arm juddering instead of settling.
+        self._homing = False
         # Safe-handoff ramp state. On the first command and after any gap
         # longer than resume_gap_s, seed _ramp_seed from the robot's actual
         # joint_pos and blend smoothly from seed → target over ramp_duration_s
@@ -229,7 +242,7 @@ class RobotNode(Node):
 
         if self._startup_joint_pos is not None:
             print(f"[{self.name}] Moving to startup pose over {self._startup_duration_s:.1f}s")
-            self._move_to_pose(self._startup_joint_pos, self._startup_duration_s)
+            interpolate_joints(self._robot, self._startup_joint_pos, self._startup_duration_s)
             print(f"[{self.name}] Startup pose reached")
 
         self._trace_open()
@@ -238,10 +251,24 @@ class RobotNode(Node):
         ts = time.time()
         now = time.monotonic()
 
-        # Paused: don't issue joint commands. i2rt's internal control loop keeps
-        # the motors at the last commanded position. Skip _last_msg_ts updates
-        # so that on resume the gap > resume_gap_s triggers a fresh ramp seed.
-        if self._paused:
+        # Paused or homing: don't issue joint commands. i2rt's internal control
+        # loop keeps the motors at the last commanded position. Skip
+        # _last_msg_ts updates so that on resume the gap > resume_gap_s
+        # triggers a fresh ramp seed.
+        #
+        # _homing is checked independently of _paused so a resume that lands
+        # mid-home cannot start the ramp on top of the running interpolation —
+        # correctness here must not depend on the TUI's key-gate timing.
+        if self._paused or self._homing:
+            # Cancel any in-flight ramp and force the next command to seed a
+            # fresh one. Resetting _last_msg_ts (rather than relying on the
+            # resume_gap_s heuristic) makes the handoff unconditional: even a
+            # pause shorter than resume_gap_s, or one landing mid-ramp, still
+            # gets a ramp seeded from the arm's actual position. Without it the
+            # first command after the gate would pass straight through and the
+            # arm would snap to the leader's pose.
+            self._ramping = False
+            self._last_msg_ts = 0.0
             self.publish("joint_state", self._robot.get_observations(), ts=ts)
             return
 
@@ -321,11 +348,35 @@ class RobotNode(Node):
         self._trace_row(ts, cmd_ts, is_new, target, applied, obs)
         self.publish("joint_state", obs, ts=ts)
 
+    def _home_target(self) -> list[float] | None:
+        return self._home_joint_pos if self._home_joint_pos is not None else self._startup_joint_pos
+
+    def home_duration_estimate(self) -> float:
+        return self._home_duration_s if self._home_target() is not None else 0.0
+
+    def home(self) -> None:
+        """Interpolate to the home pose.  Session.home() pauses us first, so
+        step() is not commanding the leader's pose at the same time."""
+        target = self._home_target()
+        if target is None or self._robot is None:
+            return
+        print(f"[{self.name}] Homing over {self._home_duration_s:.1f}s")
+        self._homing = True
+        try:
+            reached = interpolate_joints(
+                self._robot, target, self._home_duration_s, should_stop=lambda: self._home_abort
+            )
+            print(f"[{self.name}] {'Home pose reached' if reached else 'Homing cut short by shutdown'}")
+        finally:
+            # Cleared even on failure, or step() would stay gated forever and
+            # the arm would never respond to the leader again.
+            self._homing = False
+
     def cleanup(self) -> None:
         if self._shutdown_joint_pos is not None and self._robot is not None:
             print(f"[{self.name}] Parking at shutdown pose over {self._shutdown_duration_s:.1f}s")
             try:
-                self._move_to_pose(self._shutdown_joint_pos, self._shutdown_duration_s)
+                interpolate_joints(self._robot, self._shutdown_joint_pos, self._shutdown_duration_s)
                 print(f"[{self.name}] Shutdown pose reached")
             except Exception as exc:
                 print(f"[{self.name}] Failed to park at shutdown pose: {exc}")
@@ -334,19 +385,6 @@ class RobotNode(Node):
             self._robot.stop()
 
         self._trace_close()
-
-    def _move_to_pose(self, target: list[float], duration_s: float) -> None:
-        """Smoothly interpolate robot to target joint position."""
-        target_arr = np.asarray(target, dtype=np.float64)
-        if hasattr(self._robot, "move_joints"):
-            self._robot.move_joints(target_arr, time_interval_s=duration_s)
-        else:
-            current = np.asarray(self._robot.get_joint_pos(), dtype=np.float64)
-            steps = max(1, int(duration_s * 25))
-            for i in range(steps + 1):
-                alpha = i / steps
-                self._robot.command_joint_pos((1.0 - alpha) * current + alpha * target_arr)
-                time.sleep(duration_s / steps)
 
     @classmethod
     def build_kwargs(cls, params: dict) -> dict:
@@ -363,6 +401,8 @@ class RobotNode(Node):
             "startup_duration_s",
             "shutdown_joint_pos",
             "shutdown_duration_s",
+            "home_joint_pos",
+            "home_duration_s",
             "ramp_duration_s",
             "resume_gap_s",
             "debug_trace",

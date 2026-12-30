@@ -71,6 +71,9 @@ class Node(ABC):
     # flush expensive work in cleanup() (e.g. LeRobotRecorderNode encoding an
     # episode's video) raise it, or that work is killed half-written.
     stop_timeout: float = 3.0
+    # Seconds a home() that is still running at shutdown may keep going before
+    # it is aborted. 0 suits a node whose cleanup() moves the hardware itself.
+    home_finish_s: float = 0.0
 
     _step_count: int = 0
     _step_hz: float = 0.0
@@ -110,6 +113,11 @@ class Node(ABC):
         # Base behaviour is a no-op; RobotNode overrides to stop issuing joint
         # commands while paused so the motors hold their last pose.
         self._paused: bool = False
+        # home() runs on its own thread. It is only accepted between setup() and
+        # cleanup(), so it never shares the driver with a startup or shutdown move.
+        self._home_thread: threading.Thread | None = None
+        self._accepts_home = False
+        self._home_abort = False
 
     # ------------------------------------------------------------------
     # Subclass interface
@@ -166,6 +174,65 @@ class Node(ABC):
     @property
     def is_paused(self) -> bool:
         return self._paused
+
+    # ------------------------------------------------------------------
+    # Home — move to the configured home pose (h key in the TUI)
+    # ------------------------------------------------------------------
+
+    def home(self) -> None:
+        """Move to the configured home pose.  Default: no-op.
+
+        RobotNode and AgentNode override this; cameras and recorders ignore it.
+        Called on a background thread inside the node subprocess (see
+        start_home), so implementations may block for the whole motion, but
+        they must return promptly once abort_home() has been called.
+        Session.home() pauses every node first, so RobotNode.step() is not
+        issuing joint commands while the interpolation runs.
+        """
+
+    def start_home(self) -> None:
+        """Run home() on a background thread, one at a time."""
+        if not self._accepts_home:
+            logger.warning(f"[{self.name}] starting up or shutting down — home ignored")
+            return
+        if self._home_thread is not None and self._home_thread.is_alive():
+            logger.warning(f"[{self.name}] home already in progress — ignoring")
+            return
+
+        def _run() -> None:
+            try:
+                self.home()
+            except Exception:
+                logger.exception(f"[{self.name}] home failed")
+
+        self._home_thread = threading.Thread(target=_run, daemon=True, name="Home")
+        self._home_thread.start()
+
+    def abort_home(self) -> None:
+        """Make a running home() return, and any later one do nothing (shutdown only)."""
+        self._home_abort = True
+
+    def _end_home(self) -> None:
+        """Get home() off the hardware, so that cleanup() has it to itself."""
+        self._accepts_home = False
+        thread = self._home_thread
+        if thread is not None and self.home_finish_s > 0:
+            thread.join(timeout=self.home_finish_s)
+        self.abort_home()
+        if thread is not None:
+            thread.join(timeout=1.0)
+            if thread.is_alive():
+                logger.error(f"[{self.name}] home did not stop — cleaning up regardless")
+
+    def home_duration_estimate(self) -> float:
+        """Seconds home() will take, or 0.0 if this node doesn't move.
+
+        Read in the parent process (before the node is forked) so the TUI can
+        size the window during which [q] and [space] are ignored. An estimate
+        is enough: it only gates keys, and erring long merely holds those keys
+        a moment past the motion.
+        """
+        return 0.0
 
     # ------------------------------------------------------------------
     # Transport helpers (available inside step())
@@ -238,6 +305,7 @@ class Node(ABC):
         self._step_count = 0
         self._last_stats_t = time.perf_counter()
         self._perf.reset()
+        self._accepts_home = True
 
         try:
             if self.subscriber_driven:
@@ -247,7 +315,10 @@ class Node(ABC):
             else:
                 self._run_fixed_rate()
         finally:
-            self.cleanup()
+            try:
+                self._end_home()
+            finally:
+                self.cleanup()
             if self._publisher:
                 self._publisher.close()
             if self._subscriber:
@@ -337,6 +408,8 @@ def _host_worker(
         STOP                — call node.stop(), break out of control loop
         START_RECORDING:<d> — call node.start_recording(d)
         STOP_RECORDING      — call node.stop_recording()
+        PAUSE / RESUME      — call node.pause() / node.resume()
+        HOME                — ack, then run node.home() on a background thread
     """
     # Detach from the parent's terminal: redirect stdin so that
     # libraries using input() / readline don't get the TUI's setcbreak stdin.
@@ -409,6 +482,12 @@ def _host_worker(
                 except Exception:
                     logging.exception(f"[{node.name}] resume failed")
                 ctrl.send(_CTRL_OK)
+            elif msg == b"HOME":
+                # Ack before moving: the motion outlives the requester's timeout,
+                # and acking first lets every node home concurrently instead of
+                # one arm at a time.
+                ctrl.send(_CTRL_OK)
+                node.start_home()
             else:
                 # Unknown command — send OK to unblock the requester
                 ctrl.send(_CTRL_OK)
@@ -515,10 +594,27 @@ class ProcessHost:
         """Tell the node subprocess to exit its paused state."""
         self._request(b"RESUME")
 
+    def home(self) -> None:
+        """Tell the node subprocess to move to its home pose.
+
+        Returns as soon as the node acks — the motion itself runs on a
+        background thread over there, so this never blocks the TUI key thread
+        for the duration of the move.
+        """
+        self._request(b"HOME")
+
     @property
     def is_alive(self) -> bool:
         """True while the node subprocess is still running."""
         return self._proc is not None and self._proc.is_alive()
+
+    @property
+    def home_duration_estimate(self) -> float:
+        """How long this node's home() will run, per the node itself."""
+        try:
+            return float(self._node.home_duration_estimate())
+        except Exception:
+            return 0.0
 
     @property
     def stop_timeout(self) -> float:

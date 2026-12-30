@@ -23,7 +23,7 @@ collisions experienced by the follower arm.
 
 import importlib
 import logging
-import time
+import threading
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -31,6 +31,7 @@ import yaml as _yaml
 from dm_env.specs import Array
 
 from robots_realtime.agents.agent import Agent
+from robots_realtime.robots.utils import interpolate_joints
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,8 @@ class YamLeaderAgent(Agent):
         bilateral_kp: float = 0.0,
         warmup_steps: int = 5,
         start_enabled: bool = True,
+        startup_joint_pos: Optional[List[float]] = None,
+        startup_duration_s: float = 2.0,
     ) -> None:
         self.robot_name = robot_name
         self.joint_signs = np.array(joint_signs or [1] * NUM_ARM_JOINTS, dtype=np.float64)
@@ -123,6 +126,17 @@ class YamLeaderAgent(Agent):
         self._warmup_steps = warmup_steps
         self._step = 0
         self._bilateral_enabled = bilateral_kp > 0.0
+        # Set while home() interpolates. act() runs concurrently on the node's
+        # main thread; without this, bilateral feedback would keep writing
+        # command_joint_pos at loop rate and overpower the homing motion.
+        self._homing = False
+        # True while home(hold=True) has left the arm in PD position-hold.
+        self._holding = False
+        self._home_abort = False
+        # act() checks the two flags above and writes feedback under this lock, so
+        # home() cannot start between the check and the write and then run on the
+        # feedback gains.
+        self._feedback_lock = threading.Lock()
         self._use_button = enable_button_index >= 0
         self._start_enabled = start_enabled
         self._encoder_failed = False  # Track if encoder setup failed
@@ -136,6 +150,22 @@ class YamLeaderAgent(Agent):
         self.robot = _instantiate_from_target_yaml(robot_config)
         print(f"[{robot_name}] Robot instantiated successfully")
 
+        # Store original gains for bilateral control scaling. Captured before
+        # the startup move below, because home() restores them and is called
+        # from there as well as from the TUI's [h] key.
+        if self._bilateral_enabled and hasattr(self.robot, '_kp') and hasattr(self.robot, '_kd'):
+            self._original_kp = self.robot._kp.copy()
+            self._original_kd = self.robot._kd.copy()
+        else:
+            self._original_kp = None
+            self._original_kd = None
+
+        # Same pose is reused by home() for the TUI's [h] key mid-session.
+        self._startup_joint_pos = startup_joint_pos
+        self._startup_duration_s = startup_duration_s
+        if startup_joint_pos is not None:
+            self.home()
+
         # Check if encoder chain was set up (it should be from YAML config)
         if hasattr(self.robot.motor_chain, 'same_bus_device_driver') and self.robot.motor_chain.same_bus_device_driver:
             print(f"[{robot_name}] Teaching handle encoder configured from YAML")
@@ -145,12 +175,6 @@ class YamLeaderAgent(Agent):
             print(f"[{robot_name}] WARNING: No encoder chain found - gripper control will not work")
             logger.warning(f"No encoder chain configured for {robot_name}")
             self._encoder_failed = True
-
-        # Store original kp for bilateral control scaling
-        if self._bilateral_enabled and hasattr(self.robot, '_kp'):
-            self._original_kp = self.robot._kp.copy()
-        else:
-            self._original_kp = None
 
         logger.info(f"YamLeaderAgent initialized for {robot_name} (bilateral_kp={bilateral_kp})")
 
@@ -208,11 +232,15 @@ class YamLeaderAgent(Agent):
             if self._step % 100 == 0:
                 print(f"[{self.robot_name}] WARNING: No encoder data from teaching handle")
 
-        # Bilateral control: apply follower position to leader motors
+        # Bilateral control: apply follower position to leader motors.
+        # Suppressed while homing, when home() owns the leader's command stream,
+        # and while holding, which needs the full gains until release().
         if self._bilateral_enabled and self._enabled and self._step >= self._warmup_steps:
             follower_pos = self._extract_follower_pos(obs)
             if follower_pos is not None:
-                self._send_bilateral_feedback(follower_pos[:NUM_ARM_JOINTS])
+                with self._feedback_lock:
+                    if not self._homing and not self._holding:
+                        self._send_bilateral_feedback(follower_pos[:NUM_ARM_JOINTS])
 
         self._step += 1
 
@@ -281,8 +309,89 @@ class YamLeaderAgent(Agent):
     # Lifecycle
     # ------------------------------------------------------------------ #
 
+    def home(self, hold: bool = False) -> None:
+        """Drive the leader to its startup pose.
+
+        Called once from __init__ (hold=False) and again whenever the operator
+        presses [h] in the TUI (hold=True). Safe to run alongside act(): the
+        _homing flag stops bilateral feedback from writing to the leader for
+        the duration, and MotorChainRobot guards its command/state with locks.
+
+        Args:
+            hold: keep the arm under PD position-hold at the pose instead of
+                releasing to gravity-comp idle. Gravity comp cannot hold a
+                teaching handle still — it is deliberately backdrivable, so the
+                arm sags off the pose within seconds and the follower tracks it
+                straight back out on resume. Holding makes [h] stick until
+                release() is called (which AgentNode does on resume).
+        """
+        if self._startup_joint_pos is None:
+            return
+        print(f"[{self.robot_name}] Moving to startup pose over {self._startup_duration_s:.1f}s")
+        with self._feedback_lock:
+            self._homing = True
+            # A hold left over from an earlier home() ends here. If this one
+            # fails, the finally below must release the arm.
+            self._holding = False
+        try:
+            # Bilateral scales _kp down (x bilateral_kp) and zeroes _kd, and
+            # the move commands through those same gains — at 5% stiffness
+            # the arm would sag instead of reaching the pose. Restore the
+            # configured gains first; act() re-scales them when it resumes.
+            if self._original_kp is not None:
+                # .copy() — update_kp_kd assigns by reference, and an aliased
+                # _original_kp would be corrupted by any in-place gain edit.
+                self.robot.update_kp_kd(
+                    kp=self._original_kp.copy(), kd=self._original_kd.copy()
+                )
+            if not interpolate_joints(
+                self.robot,
+                self._startup_joint_pos,
+                self._startup_duration_s,
+                should_stop=lambda: self._home_abort,
+            ):
+                print(f"[{self.robot_name}] Homing cut short by shutdown")
+                return
+            print(f"[{self.robot_name}] Startup pose reached")
+            if hold:
+                # The move already left the arm under full PD hold at the
+                # pose — leave it there. release() drops it back to compliant
+                # gravity comp when the operator resumes.
+                self._holding = True
+                print(f"[{self.robot_name}] Holding pose (released on resume)")
+        finally:
+            if not self._holding:
+                # A leader teaching handle must stay backdrivable, and
+                # the move leaves it under full PD position-hold (kp/kd
+                # from config). Drop back to compliant gravity-comp idle.
+                # In finally, not after the move: a move that fails partway
+                # would otherwise strand the handle in stiff hold with no way
+                # to grab it.
+                self.robot.enter_gravity_comp_idle()
+            self._homing = False
+
+    def abort_home(self) -> None:
+        """Make a running home() return and release the arm (shutdown only)."""
+        self._home_abort = True
+
+    def release(self) -> None:
+        """Drop a held arm back to backdrivable gravity-comp idle.
+
+        No-op unless home(hold=True) actually left the arm holding, so a plain
+        [space] resume during normal teleop cannot stomp bilateral feedback.
+        """
+        if not self._holding:
+            return
+        # In this order, or feedback from act() could be wiped by the idle command.
+        self.robot.enter_gravity_comp_idle()
+        self._holding = False
+        print(f"[{self.robot_name}] Released to gravity comp")
+
     def close(self) -> None:
         """Close the robot connection."""
+        # Never shut down with the handle stiff — e.g. [h] then [q] without an
+        # intervening resume.
+        self.release()
         if hasattr(self.robot, 'close'):
             self.robot.close()
         logger.info(f"YamLeaderAgent {self.robot_name} closed")

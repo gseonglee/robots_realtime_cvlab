@@ -124,6 +124,13 @@ class Session:
         self._episode_timeout = episode_timeout
         self._episode_timeout_timer: threading.Timer | None = None
         self._is_paused: bool = False
+        # monotonic deadline until which a home() motion is assumed in flight.
+        # Time-based rather than a completion signal from the nodes, so a
+        # wedged node can never leave the keyboard permanently gated.
+        self._home_until: float = 0.0
+        # Why the last key press was refused; the TUI shows it for a few seconds.
+        self._notice: str = ""
+        self._notice_until: float = 0.0
         self._session_start_time = time.time()
 
         self._hosts: list[ProcessHost] = []
@@ -308,8 +315,22 @@ class Session:
     def toggle_recording(self) -> None:
         if self._is_recording:
             self.end_episode(save=True)
+        elif self.is_homing:
+            self._refuse("[r] ignored: wait until homing is done, or the episode would start with it")
         else:
             self.start_episode()
+
+    def _refuse(self, why: str) -> None:
+        self._notice = why
+        self._notice_until = time.monotonic() + 5.0
+
+    def clear_notice(self) -> None:
+        self._notice_until = 0.0
+
+    @property
+    def notice(self) -> str:
+        """Why the last key press was refused, or "" once that is a few seconds old."""
+        return self._notice if time.monotonic() < self._notice_until else ""
 
     # ------------------------------------------------------------------
     # Pause / resume — gates RobotNode command output; other nodes keep
@@ -352,6 +373,70 @@ class Session:
             self.resume()
         else:
             self.pause()
+
+    def home(self) -> None:
+        """Pause, then send every node to its home pose.  Stays paused after.
+
+        Pausing first is load-bearing, not cosmetic: RobotNode.step() only
+        early-returns while paused, so without it the interpolated home motion
+        would be fighting live commands from the leader on every tick.
+
+        Returns as soon as all nodes have acked — the moves run concurrently in
+        the node subprocesses, so this is safe to call from the TUI key thread.
+        Leaving the session paused is what makes the pose stick: on resume the
+        cmd-stream gap re-seeds RobotNode's handoff ramp from the home position
+        and blends back to the leader over ramp_duration_s.
+
+        For the duration of the motion `is_homing` is True, which the TUI uses
+        to ignore [q] and [space] — quitting mid-home would run the shutdown
+        park on top of the homing interpolation, and resuming mid-home would
+        hand the arms straight back to the leader.
+
+        Refused while recording: the homing motion would be saved as part of
+        the demonstration. The operator ends the episode first, because only
+        they know whether it is worth keeping.
+        """
+        if self.is_homing:
+            return
+        if self._is_recording:
+            self._refuse("[h] ignored while recording: press [r] to save or [d] to discard first")
+            return
+        # Claim the window before doing anything, so a second call can't slip in.
+        self._home_until = time.monotonic() + self._home_window()
+        self.pause()
+        # Let any step() iteration already past the _paused check finish its
+        # command_joint_pos before the interpolation starts.
+        time.sleep(0.05)
+        for host in self._hosts:
+            try:
+                host.home()
+            except Exception:
+                logger.exception(f"[{host.node_name}] home failed")
+        # Count from here: a slow reply above delays the last arm's motion, and
+        # the keys must stay gated until that one is done too.
+        self._home_until = time.monotonic() + self._home_window()
+
+    def _home_window(self) -> float:
+        """Seconds to gate keys for: the slowest node's motion, plus margin.
+
+        getattr-guarded because this runs on the TUI keyboard thread: a
+        pre-built host without the attribute would otherwise raise out of
+        home() and kill key handling entirely, including [q].
+        """
+        longest = max(
+            (getattr(h, "home_duration_estimate", 0.0) or 0.0 for h in self._hosts),
+            default=0.0,
+        )
+        return longest + 0.5 if longest > 0.0 else 0.0
+
+    @property
+    def is_homing(self) -> bool:
+        """True while a home() motion is assumed to still be running."""
+        return time.monotonic() < self._home_until
+
+    @property
+    def home_seconds_left(self) -> float:
+        return max(0.0, self._home_until - time.monotonic())
 
     @property
     def log_dir(self) -> Path | None:

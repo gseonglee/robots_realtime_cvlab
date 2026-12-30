@@ -2,7 +2,9 @@ import logging
 import signal
 import sys
 import time
-from typing import Optional
+from typing import Any, Callable, Optional
+
+import numpy as np
 
 TIMEOUT_INIT = False
 
@@ -82,6 +84,34 @@ class Rate:
             needed_sleep = max(0, self.last + self.dt - time.time() - 0.0001)  # 0.0001 is the time it takes to sleep
             time.sleep(needed_sleep)
         self.last = time.time()
+
+
+def interpolate_joints(
+    robot: Any,
+    target: Any,
+    duration_s: float,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """Drive ``robot`` in a straight joint-space line from where it is to ``target``.
+
+    The same motion as i2rt's MotorChainRobot.move_joints(), which cannot be
+    interrupted. ``should_stop`` is polled before every command; once it returns
+    True nothing more is sent and the arm stays at the last commanded point.
+
+    Returns True if the target was commanded, False if the motion was cut short.
+    """
+    target = np.asarray(target, dtype=np.float64)
+    start = np.array(robot.get_joint_pos(), dtype=np.float64)
+    if start.shape != target.shape:
+        raise ValueError(f"target has shape {target.shape}, the robot reports {start.shape}")
+    steps = max(50, int(duration_s * 25))
+    for i in range(steps + 1):
+        if should_stop is not None and should_stop():
+            return False
+        alpha = i / steps
+        robot.command_joint_pos((1.0 - alpha) * start + alpha * target)
+        time.sleep(duration_s / steps)
+    return True
 
 
 def easeInOutQuad(t):

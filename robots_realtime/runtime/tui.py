@@ -60,7 +60,41 @@ def _make_table(session, nodes_with_errors: set[str] | None = None) -> Table:
     return table
 
 
+def _rec_clock(session) -> Text:
+    """``● REC 00:12``, or empty while not recording."""
+    t = Text()
+    if not session.is_recording:
+        return t
+    elapsed = int(time.time() - (session.episode_start_time or time.time()))
+    h, rem = divmod(elapsed, 3600)
+    m, s   = divmod(rem, 60)
+    t.append("● REC ", style="bold red")
+    t.append(f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}", style="bold white")
+    return t
+
+
 def _recording_line(session) -> Text:
+    # An episode keeps recording while paused, so the clock stays in front of
+    # the banners below.
+    rec = _rec_clock(session)
+    if rec:
+        rec.append("   ")
+    if getattr(session, "is_homing", False):
+        # Takes priority over the pause banner: homing implies paused, and the
+        # operator needs to know why [q] / [space] are not responding.
+        t = Text()
+        t.append("⌂  HOMING", style="bold cyan")
+        t.append(f"  {session.home_seconds_left:.1f}s", style="bold white")
+        pending = getattr(session, "_pending_key", None)
+        if pending is not None:
+            queued = "resume" if pending == " " else "quit"
+            t.append(f"  ({queued} queued — fires when homing completes)", style="yellow")
+        else:
+            t.append(
+                "  (arms moving to zero — [q]/[space] queue until done, Ctrl-C to force)",
+                style="dim",
+            )
+        return rec + t
     if session.is_paused:
         # Big visible indicator — gates RobotNode commands, so the operator
         # should know at a glance that motors are held.
@@ -71,21 +105,14 @@ def _recording_line(session) -> Text:
             hint += " + auto-record"
         hint += ")"
         t.append(hint, style="dim")
-        return t
+        return rec + t
     if not session.is_recording:
         return Text("○  idle", style="dim")
 
-    start = session.episode_start_time or time.time()
-    elapsed = int(time.time() - start)
-    h, rem = divmod(elapsed, 3600)
-    m, s   = divmod(rem, 60)
-    clock  = f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
-
-    t = Text()
-    t.append("● ", style="bold red")
-    t.append(clock, style="bold white")
+    t = _rec_clock(session)
     timeout = getattr(session, "_episode_timeout", None)
     if timeout is not None:
+        elapsed = int(time.time() - (session.episode_start_time or time.time()))
         remaining = max(0, int(timeout - elapsed))
         rm, rs = divmod(remaining, 60)
         t.append(f"  ({rm:02d}:{rs:02d} left)", style="yellow")
@@ -94,15 +121,22 @@ def _recording_line(session) -> Text:
 
 
 def _help_line(session=None) -> Text:
+    homing = getattr(session, "is_homing", False) if session is not None else False
+    recording = getattr(session, "is_recording", False) if session is not None else False
+    # Keys that are held back or refused render dim instead of bold, so the
+    # legend matches what the keyboard will actually do.
+    live, gated = "bold white", ("dim" if homing else "bold white")
+
     t = Text(justify="right", style="dim")
-    t.append("[r]", style="bold white"); t.append(" record  ")
-    t.append("[d]", style="bold white"); t.append(" discard  ")
-    t.append("[space]", style="bold white")
+    t.append("[r]", style=live if recording else gated); t.append(" record  ")
+    t.append("[d]", style=live); t.append(" discard  ")
+    t.append("[h]", style="dim" if recording else gated); t.append(" home  ")
+    t.append("[space]", style=gated)
     if session is not None and session.is_paused:
         t.append(" resume  ")
     else:
         t.append(" pause  ")
-    t.append("[q]", style="bold white"); t.append(" quit")
+    t.append("[q]", style=gated); t.append(" quit")
     return t
 
 
@@ -186,6 +220,9 @@ def _render(session, n_log_lines: int = 8) -> Panel:
 
     content.add_row(Rule(style="dim"))
     content.add_row(Columns([rec_line, help_line], expand=True))
+    notice = getattr(session, "notice", "")
+    if notice:
+        content.add_row(Text(f"⚠  {notice}", style="bold yellow"))
 
     if log_dir is not None:
         content.add_row(Rule(style="dim"))
@@ -197,22 +234,53 @@ def _render(session, n_log_lines: int = 8) -> Panel:
 
 # ── Keyboard reader ───────────────────────────────────────────────────────────
 
+# Keys that must not take effect while a home is interpolating: resuming would
+# hand the arms back to the leader mid-motion, quitting would run the shutdown
+# park on top of it. They are deferred rather than ignored — silently dropping
+# a [space] leaves the operator believing they resumed when they have not.
+_DEFERRED_WHILE_HOMING = (" ", "q")
+
+
 def _read_keys(session, stop_event: threading.Event) -> None:
     """Read single keypresses from stdin without echoing.
 
     Terminal setup (setcbreak) is owned by run_tui, not here.
     """
+
+    def dispatch(ch: str) -> bool:
+        """Run the action bound to ch.  True means the loop should exit."""
+        session.clear_notice()
+        if ch == "r":
+            session.toggle_recording()
+        elif ch == "d":
+            session.end_episode(save=False)
+        elif ch == "h":
+            # Returns once every node acks; the arms move in their own
+            # subprocesses so this loop keeps reading keys meanwhile.
+            # Session.home() ignores the press if one is already running, and
+            # refuses it, with a notice, while recording.
+            session.home()
+        elif ch == " ":
+            session.toggle_pause()
+        elif ch == "q":
+            stop_event.set()
+            return True
+        return False
+
     while not stop_event.is_set():
+        # Fire a key that arrived mid-home as soon as the window closes.
+        pending = getattr(session, "_pending_key", None)
+        if pending is not None and not session.is_homing:
+            session._pending_key = None
+            if dispatch(pending):
+                break
+
         if _stdin_ready():
             ch = sys.stdin.read(1)
-            if ch == "r":
-                session.toggle_recording()
-            elif ch == "d":
-                session.end_episode(save=False)
-            elif ch == " ":
-                session.toggle_pause()
-            elif ch == "q":
-                stop_event.set()
+            if ch in _DEFERRED_WHILE_HOMING and session.is_homing:
+                session._pending_key = ch      # shown in the TUI banner
+                continue
+            if dispatch(ch):
                 break
 
 

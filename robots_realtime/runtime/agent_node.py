@@ -29,6 +29,7 @@ Subscribed topics: state_topics.values() + image_topics.values()
 from __future__ import annotations
 
 import importlib
+import inspect
 import time
 
 import numpy as np
@@ -62,6 +63,9 @@ class AgentNode(Node):
 
     role = NodeRole.CONTROLLER
     published_topics: list[str] = ["joint_pos", "record"]
+    # A leader has no shutdown park: closing it cuts the torque wherever the arm
+    # is. So let a running home() bring it down first, within stop_timeout.
+    home_finish_s: float = 2.5
 
     def __init__(
         self,
@@ -222,6 +226,52 @@ class AgentNode(Node):
             pos = pos.copy()
             pos[-1] = float(np.clip((pos[-1] - self._gripper_closed_deg) / span, 0.0, 1.0))
         return pos
+
+    def home(self) -> None:
+        """Delegate to the agent if it knows how to home its own hardware.
+
+        Passes hold=True when the agent supports it: Session.home() leaves the
+        session paused, and a leader released to gravity comp would sag off the
+        pose while paused, taking the follower with it on resume. resume()
+        below releases it again.
+        """
+        agent = self._agent
+        if agent is None or not hasattr(agent, "home"):
+            return
+        if self._agent_accepts("home", "hold"):
+            agent.home(hold=True)
+        else:
+            agent.home()
+
+    def abort_home(self) -> None:
+        super().abort_home()
+        if self._agent is not None and hasattr(self._agent, "abort_home"):
+            self._agent.abort_home()
+
+    def resume(self) -> None:
+        super().resume()
+        agent = self._agent
+        if agent is not None and hasattr(agent, "release"):
+            agent.release()
+
+    def _agent_accepts(self, method: str, param: str) -> bool:
+        try:
+            return param in inspect.signature(getattr(self._agent, method)).parameters
+        except (TypeError, ValueError):
+            return False
+
+    def home_duration_estimate(self) -> float:
+        # Read in the parent process, where the agent has not been built yet —
+        # so fall back to the YAML kwargs that setup() will construct it from.
+        agent = self._agent
+        if agent is None:
+            kw = self._agent_kwargs
+            if kw.get("startup_joint_pos") is None:
+                return 0.0
+            return float(kw.get("startup_duration_s", 2.0))
+        if not hasattr(agent, "home") or getattr(agent, "_startup_joint_pos", None) is None:
+            return 0.0
+        return float(getattr(agent, "_startup_duration_s", 0.0) or 0.0)
 
     def cleanup(self) -> None:
         if self._agent is not None and hasattr(self._agent, "close"):
