@@ -389,16 +389,40 @@ class RobotNode(Node):
                 except (KeyError, TypeError, ValueError, OverflowError):
                     target = None
                 timeout = self._command_timeout_s
-                stale = timeout is not None and (cmd_ts is None or not 0 <= time.time() - cmd_ts <= timeout)
-                if (stale or target is None or target.ndim != 1 or not target.size
-                        or (self._command_shape is not None and target.shape != self._command_shape)
-                        or not np.isfinite(target).all()):
+                received = time.time()
+                age = received - cmd_ts if cmd_ts is not None else None
+                stale = timeout is not None and (age is None or not 0 <= age <= timeout)
+                invalid = (
+                    target is None or target.ndim != 1 or not target.size
+                    or (self._command_shape is not None and target.shape != self._command_shape)
+                    or not np.isfinite(target).all()
+                )
+                if stale or invalid:
                     if not self._command_fault:
                         print(f"[{self.name}] stale or invalid command, holding position", flush=True)
                     self._command_fault = True
-                    self._reset_motion()
+                    # Hold without sending anything. Only a brief expiry of the
+                    # last accepted, speed-limited command can resume in place.
+                    short_hold = (
+                        not invalid
+                        and self._max_joint_speed is not None
+                        and cmd_ts == self._last_msg_ts
+                        and age is not None
+                        and 0 <= age <= self._resume_gap_s
+                    )
+                    if not short_hold:
+                        self._reset_motion()
                     self.publish("joint_state", self._robot.get_observations(), ts=ts)
                     return
+                if self._command_fault and self._limited_cmd is not None:
+                    if cmd_ts <= self._last_msg_ts or received - self._last_msg_ts > self._resume_gap_s:
+                        self._reset_motion()
+                    else:
+                        # Freeze the ramp and spend no motion budget for held
+                        # time. The tracking bound still applies on this tick.
+                        if self._ramping:
+                            self._ramp_start_time += now - self._limited_t
+                        self._limited_t = now
                 self._command_fault = False
                 # End-to-end latency from the agent's publish timestamp to this
                 # poll consuming the command. Captures CAN freshness + publish +

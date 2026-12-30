@@ -179,7 +179,14 @@ An OpenPI JIT compilation can outlast the current chunk. After the last
 action is consumed, the RTC client logs the first empty poll and stops
 publishing commands until it has a new action. The robot node may still
 track the most recent target until its command timeout. The CVLAB MolmoAct2
-config sets this timeout to 150 ms. Its server warms up both inference
+config sets this timeout to 150 ms. During a short timeout the node sends
+no joint commands. If a fresh action arrives within 200 ms of the last
+accepted action's timestamp, the speed limiter resumes from the held command
+without accruing motion during the gap. Any active ramp resumes where it
+paused. The measured tracking bound still takes precedence. Longer outages,
+invalid targets and explicit pauses require a new handoff from measured pose.
+
+The MolmoAct2 server warms up both inference
 paths before accepting connections.
 
 ### 2. Prefix-weight schedules

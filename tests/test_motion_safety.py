@@ -83,6 +83,73 @@ class TrackingTests(unittest.TestCase):
         self.node.setup()
         self.band = np.deg2rad(8.5)
 
+    def tick(self, t, stamp):
+        self.node._subscriber.get_latest.return_value = {
+            "ts": 100 + stamp, "data": {"joint_pos": np.ones(7) if stamp >= 2 else np.zeros(7)}
+        }
+        with patch("robots_realtime.runtime.environment.robot_node.time", wraps=time) as clock:
+            clock.time.return_value = 100 + t
+            clock.monotonic.return_value = t
+            self.node.step()
+
+    def start_watchdog_hold(self, ramp_duration=1.5):
+        self.node._subscriber = Mock()
+        self.node.publish = Mock()
+        self.node._command_timeout_s = 0.15
+        self.node._ramp_duration_s = ramp_duration
+        for i in range(20):
+            self.tick(i / 10, i / 10)
+        self.tick(2, 2)
+        for i in range(1, 30):
+            self.tick(2 + i / 200, 2)
+        held = self.arm.command_joint_pos.call_args.args[0]
+        self.arm.command_joint_pos.reset_mock()
+        for t in (2.155, 2.160, 2.165):
+            self.tick(t, 2)
+        self.arm.command_joint_pos.assert_not_called()
+        return held
+
+    def test_short_watchdog_hold_preserves_command_and_speed_budget(self):
+        held = self.start_watchdog_hold()
+        self.assertGreater(held[0], 0)
+        self.tick(2.170, 2.170)
+        np.testing.assert_allclose(self.arm.command_joint_pos.call_args.args[0], held)
+        self.assertFalse(self.node._ramping)
+        self.tick(2.175, 2.170)
+        delta = self.arm.command_joint_pos.call_args.args[0] - held
+        np.testing.assert_allclose(delta, np.array([np.deg2rad(17)] * 6 + [4]) / 200)
+
+    def test_short_hold_freezes_active_ramp(self):
+        held = self.start_watchdog_hold(ramp_duration=3)
+        self.tick(2.170, 2.170)
+        self.assertTrue(self.node._ramping)
+        self.assertAlmostEqual(self.node._ramp_start_time, 0.025)
+        np.testing.assert_allclose(self.arm.command_joint_pos.call_args.args[0], held)
+
+    def test_short_hold_still_enforces_tracking_bound(self):
+        held = self.start_watchdog_hold()
+        self.arm.get_joint_pos.return_value = np.full(7, 0.5)
+        self.tick(2.170, 2.170)
+        cmd = self.arm.command_joint_pos.call_args.args[0]
+        np.testing.assert_allclose(cmd[:6], 0.5 - self.band)
+        self.assertEqual(cmd[6], held[6])
+
+    def test_pause_during_short_hold_restarts_handoff(self):
+        self.start_watchdog_hold()
+        self.node.pause()
+        self.node.resume()
+        self.arm.get_joint_pos.return_value = np.full(7, 0.3)
+        self.tick(2.170, 2.170)
+        self.assertTrue(self.node._ramping)
+        np.testing.assert_allclose(self.arm.command_joint_pos.call_args.args[0], 0.3)
+
+    def test_late_delivery_after_hold_restarts_handoff(self):
+        self.start_watchdog_hold()
+        self.arm.get_joint_pos.return_value = np.full(7, 0.3)
+        self.tick(2.210, 2.190)
+        self.assertTrue(self.node._ramping)
+        np.testing.assert_allclose(self.arm.command_joint_pos.call_args.args[0], 0.3)
+
     def test_blocked_arm_tracks_both_bounds_and_gripper_remains_free(self):
         target = np.array([1, -1] * 3 + [1])
         for i in range(201):
