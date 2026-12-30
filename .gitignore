@@ -13,3 +13,20 @@ __pycache__/
 .venv/
 .ruff_cache/
 recordings/
+
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.local.yaml
+*.local.yml
+
+# Robot experiment artifacts
+debug_traces/
+rr_logs_*/
+rr_recordings/
+*.mcap
+yam_left_*.csv
+yam_right_*.csv

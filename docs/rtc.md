@@ -180,7 +180,9 @@ action is consumed, the RTC client logs the first empty poll and stops
 publishing commands until it has a new action. The robot node may still
 track the most recent target until its command timeout. The CVLAB MolmoAct2
 config sets this timeout to 150 ms. During a short timeout the node sends
-no joint commands. If a fresh action arrives within 200 ms of the last
+no joint commands. Both arms use `resume_gap_s: 0.30` to cover observed
+200–237 ms gaps plus scheduling jitter. The generic default is 0.20 s.
+If a fresh action arrives within 300 ms of the last
 accepted action's timestamp, the speed limiter resumes from the held command
 without accruing motion during the gap. Any active ramp resumes where it
 paused. The measured tracking bound still takes precedence. Longer outages,

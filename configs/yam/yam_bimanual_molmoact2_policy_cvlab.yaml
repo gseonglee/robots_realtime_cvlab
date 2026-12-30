@@ -73,6 +73,7 @@ nodes:
     poll_freq: 200
     ramp_duration_s: 1.5
     # Arm speed 17 deg/s in radians, gripper 4 strokes/s. Tracking applies to arm joints only.
+    resume_gap_s: 0.30  # preserve limiter and ramp across brief RTC holds
     command_timeout_s: 0.15  # stop tracking after 150 ms without a fresh command
     max_joint_speed: [0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 4.0]
     max_tracking_error_deg: 8.5
@@ -91,6 +92,7 @@ nodes:
     cmd_topic: molmoact2_policy/right_pos
     poll_freq: 200
     ramp_duration_s: 1.5
+    resume_gap_s: 0.30  # preserve limiter and ramp across brief RTC holds
     command_timeout_s: 0.15  # stop tracking after 150 ms without a fresh command
     max_joint_speed: [0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 4.0]
     max_tracking_error_deg: 8.5

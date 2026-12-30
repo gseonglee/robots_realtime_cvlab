@@ -4,11 +4,13 @@ import importlib.util
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 from robots_realtime.agents.policy_learning.async_pi0_agent import AsyncDiffusionAgent
+from robots_realtime.runtime.config import _load_yaml_tree
 from robots_realtime.runtime.environment.robot_node import RobotNode
 from robots_realtime.runtime.session import Session
 
@@ -118,6 +120,30 @@ class TrackingTests(unittest.TestCase):
         self.tick(2.175, 2.170)
         delta = self.arm.command_joint_pos.call_args.args[0] - held
         np.testing.assert_allclose(delta, np.array([np.deg2rad(17)] * 6 + [4]) / 200)
+
+    def test_cvlab_rtc_gaps_and_late_recovery(self):
+        path = Path(__file__).resolve().parents[1] / "configs/yam/yam_bimanual_molmoact2_policy_cvlab.yaml"
+        arms = [n for n in _load_yaml_tree(path)["nodes"] if n["type"] == "RobotNode"]
+        self.assertEqual({n["name"] for n in arms}, {"yam_left", "yam_right"})
+        for arm in arms:
+            for gap_ms in (200, 233, 237, 310):
+                with self.subTest(arm=arm["name"], gap_ms=gap_ms):
+                    kwargs = RobotNode.build_kwargs(arm)
+                    self.assertEqual(kwargs["command_timeout_s"], 0.15)
+                    self.assertEqual(kwargs["resume_gap_s"], 0.30)
+                    kwargs.pop("startup_joint_pos", None)
+                    self.node = RobotNode(robot=self.arm, **kwargs)
+                    self.node.setup()
+                    held = self.start_watchdog_hold()
+                    for ms in range(170, gap_ms, 5):
+                        self.tick(2 + ms / 1000, 2)
+                    self.arm.command_joint_pos.assert_not_called()
+                    stamp = 2 + gap_ms / 1000
+                    self.tick(stamp + 0.004, stamp)
+                    restart = gap_ms == 310
+                    self.assertEqual(self.node._ramping, restart)
+                    expected = np.zeros(7) if restart else held
+                    np.testing.assert_allclose(self.arm.command_joint_pos.call_args.args[0], expected)
 
     def test_short_hold_freezes_active_ramp(self):
         held = self.start_watchdog_hold(ramp_duration=3)
