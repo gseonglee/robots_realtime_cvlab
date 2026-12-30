@@ -18,6 +18,20 @@ Session YAML schema:
           right: gello_right/joint_pos
         ...
 
+A config may inherit from another with a top-level `extends:` key, so a
+per-task leaf config only has to spell out what differs from its base:
+
+    extends: ../yam_bimanual_yam_leader_lerobot.yaml
+    nodes:
+      - name: lerobot_recorder
+        task: "fold the towel"
+
+The path is relative to the file that declares it (a list applies several
+bases left to right). Mappings deep-merge; lists are replaced wholesale,
+except the top-level `nodes` list, which merges stanza-by-stanza on `name`.
+A stanza naming a node the base does not have adds it (and must carry
+`type`); `remove: true` drops an inherited node.
+
 Alternatively, pass a Python module dotted path (no .yaml extension) that
 exports a make_session() function — for backward compatibility.
 """
@@ -136,15 +150,109 @@ def _resolve_policy_name(save_root_template: str, nodes_cfg: list[dict]) -> str:
     return save_root_template
 
 
+# ── Config inheritance (`extends:`) ───────────────────────────────────────────
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge `override` onto `base`. Lists are replaced, not concatenated."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _merge_nodes(base_nodes: list[dict], override_nodes: list[dict]) -> list[dict]:
+    """Merge node stanzas by `name`, keeping the base ordering.
+
+    Unlike a plain list replace, this lets a leaf config retune one node (say
+    the recorder's task string) without restating the whole robot/camera graph.
+    """
+    merged = [dict(node) for node in base_nodes]
+    index = {node["name"]: i for i, node in enumerate(merged) if "name" in node}
+
+    for node in override_nodes:
+        name = node.get("name")
+        if name is None:
+            raise ValueError(
+                f"Node stanza in an extending config has no 'name', so there is "
+                f"nothing to merge it onto: {node}"
+            )
+        node = dict(node)
+        remove = bool(node.pop("remove", False))
+        pos = index.get(name)
+
+        if remove:
+            if pos is None:
+                raise ValueError(f"Cannot remove node '{name}': no base node has that name")
+            merged[pos] = None
+            del index[name]  # a later stanza with this name re-adds it as a new node
+            continue
+
+        if pos is None:
+            if "type" not in node:
+                raise ValueError(
+                    f"Node '{name}' is not in the base config, so it is a new node "
+                    f"and must declare a 'type'"
+                )
+            index[name] = len(merged)
+            merged.append(node)
+        else:
+            merged[pos] = _deep_merge(merged[pos], node)
+
+    return [node for node in merged if node is not None]
+
+
+def _load_yaml_tree(yaml_path: Path, _seen: tuple[Path, ...] = ()) -> dict:
+    """Load a YAML config, resolving its `extends:` chain into a single dict."""
+    import yaml
+
+    resolved = yaml_path.resolve()
+    if resolved in _seen:
+        chain = " -> ".join(str(p) for p in (*_seen, resolved))
+        raise ValueError(f"Circular 'extends' in session configs: {chain}")
+
+    with open(yaml_path) as f:
+        cfg = yaml.safe_load(f) or {}
+
+    parents = cfg.pop("extends", None)
+    if parents is None:
+        return cfg
+    if isinstance(parents, str):
+        parents = [parents]
+
+    base: dict = {}
+    for parent in parents:
+        parent_path = Path(parent)
+        if not parent_path.is_absolute():
+            parent_path = yaml_path.parent / parent_path
+        if not parent_path.exists():
+            raise FileNotFoundError(
+                f"{yaml_path} extends '{parent}', which does not exist "
+                f"(resolved to {parent_path})"
+            )
+        base = _merge_config(base, _load_yaml_tree(parent_path, (*_seen, resolved)))
+
+    return _merge_config(base, cfg)
+
+
+def _merge_config(base: dict, override: dict) -> dict:
+    """Merge two whole session configs — `nodes` by name, everything else deeply."""
+    merged = _deep_merge(base, override)
+    if isinstance(base.get("nodes"), list) and isinstance(override.get("nodes"), list):
+        merged["nodes"] = _merge_nodes(base["nodes"], override["nodes"])
+    return merged
+
+
 def _load_from_yaml(yaml_path: Path) -> "Session":
     try:
-        import yaml
+        import yaml  # noqa: F401
     except ImportError as e:
         raise ImportError("PyYAML is required to load YAML session configs. "
                           "Install it with: pip install pyyaml") from e
 
-    with open(yaml_path) as f:
-        cfg = yaml.safe_load(f)
+    cfg = _load_yaml_tree(yaml_path)
 
     if cfg.get("version") != "1":
         raise ValueError(f"Unsupported session config version: {cfg.get('version')}")
