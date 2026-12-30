@@ -217,7 +217,7 @@ Policy는 별도의 **policy 서버**(GPU)에서 돌고, rr-session이 websocket
 - OpenPI는 카메라 이미지가 224×224 center crop으로 들어갑니다 (`publish_resize`). 학습 설정과 다르면 맞춥니다.
 - `agent_kwargs`의 `ip` / `port`는 policy 서버 주소입니다. 기본값은 `127.0.0.1` / `8012`입니다.
 - MolmoAct2는 `prompt`를 학습 데이터셋의 `task` 문장과 똑같이 맞춥니다. 카메라 이름과 이미지 크기는 바꾸지 않아도 됩니다.
-- MolmoAct2 config는 관절 속도를 1.0 rad/s로 제한합니다 (`max_joint_speed`). 동작을 확인한 뒤에 올립니다.
+- MolmoAct2 config는 관절 명령 속도를 17°/s, 실측 위치와의 명령 차이를 8.5°로 제한합니다. RTC는 남은 명령 중 최대 20개를 참조하며 버퍼가 비면 새 명령을 기다립니다.
 
 **② Policy 서버 실행** (터미널 1)
 
@@ -225,7 +225,7 @@ MolmoAct2는 이 레포 폴더에서 LeRobot의 python으로 실행합니다. `R
 
 ```bash
 ~/project/<이름>/execution/lerobot/.venv/bin/python scripts/serve_molmoact2.py \
-    --num-steps 8 --checkpoint ~/project/<이름>/finetuned/<task>-50000
+    --num-steps 10 --checkpoint ~/project/<이름>/finetuned/<task>-50000
 ```
 
 - `--checkpoint`를 빼면 fine-tuning 전의 기본 모델(`allenai/MolmoAct2-BimanualYAM`)로 실행합니다.

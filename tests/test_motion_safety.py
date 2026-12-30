@@ -66,6 +66,60 @@ class MotionTests(unittest.TestCase):
             np.testing.assert_allclose(commands[-1], [2, 0])
 
 
+class TrackingTests(unittest.TestCase):
+    def setUp(self):
+        self.arm = Mock()
+        self.arm.get_robot_info.return_value = {"gripper_index": 6}
+        self.arm.get_observations.return_value = {}
+        self.arm.get_joint_pos.return_value = np.zeros(7)
+        self.node = RobotNode(
+            robot=self.arm,
+            cmd_topic="policy",
+            max_joint_speed=[np.deg2rad(17)] * 6 + [4.0],
+            max_tracking_error_deg=8.5,
+            ramp_duration_s=0,
+            home_joint_pos=[1.0] * 7,
+        )
+        self.node.setup()
+        self.band = np.deg2rad(8.5)
+
+    def test_blocked_arm_tracks_both_bounds_and_gripper_remains_free(self):
+        target = np.array([1, -1] * 3 + [1])
+        for i in range(201):
+            cmd = self.node._limit_speed(target, i / 200)
+            np.testing.assert_allclose(cmd[:6], target[:6] * min(i / 200 * np.deg2rad(17), self.band))
+            self.assertAlmostEqual(cmd[6], min(4 * i / 200, 1))
+        self.arm.get_joint_pos.return_value = cmd.copy()
+        next_cmd = self.node._limit_speed(target, 1.005)
+        np.testing.assert_allclose(next_cmd[:6] - cmd[:6], target[:6] * np.deg2rad(17) / 200)
+
+    def test_invalid_feedback_during_tracking_stops_and_reseeds(self):
+        self.node._subscriber = Mock()
+        self.node.publish = Mock()
+        self.node._subscriber.get_latest.return_value = {"ts": time.time(), "data": {"joint_pos": np.ones(7)}}
+        self.node.step()
+        self.arm.command_joint_pos.reset_mock()
+        self.arm.get_joint_pos.return_value = np.full(7, np.nan)
+        self.node.step()
+        self.arm.command_joint_pos.assert_not_called()
+        self.arm.get_joint_pos.return_value = np.full(7, 0.4)
+        self.node.step()
+        np.testing.assert_allclose(self.arm.command_joint_pos.call_args.args[0], 0.4)
+
+    @patch("robots_realtime.robots.utils.time.sleep")
+    def test_blocked_home_stays_bounded_and_reports_failure(self, sleep):
+        with self.assertRaisesRegex(RuntimeError, "Tracking limit"):
+            self.node.home()
+        commands = np.array([c.args[0] for c in self.arm.command_joint_pos.call_args_list])
+        self.assertAlmostEqual(commands[:, :6].max(), self.band)
+        self.assertAlmostEqual(commands[-1, 6], 1.0)
+
+    def test_invalid_tracking_limit(self):
+        for value in (0, -1, np.inf, np.nan):
+            with self.assertRaises(ValueError):
+                RobotNode(max_tracking_error_deg=value)
+
+
 class SessionTests(unittest.TestCase):
     @patch("robots_realtime.runtime.session.MessageBus")
     def test_pause_failure_blocks_home_and_can_retry(self, bus):

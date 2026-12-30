@@ -92,6 +92,7 @@ def interpolate_joints(
     duration_s: float,
     should_stop: Optional[Callable[[], bool]] = None,
     max_joint_speed: np.ndarray | None = None,
+    tracking_band: np.ndarray | None = None,
 ) -> bool:
     """Drive ``robot`` in a straight joint-space line from where it is to ``target``.
 
@@ -118,13 +119,30 @@ def interpolate_joints(
         required = np.abs(target - start) / np.where(speed == 0, 1, speed)
         duration_s = max(duration_s, float(required.max()))
     steps = max(50, int(duration_s * 25))
-    for i in range(steps + 1):
+    command = start
+    dt = duration_s / steps
+    # A blocked arm must neither accumulate unexecuted steps nor jump
+    # straight to the target when released. Allow up to 1 s for settling.
+    extra = int(1 / dt) if tracking_band is not None and dt > 0 else 0
+    for i in range(steps + 1 + extra):
         if should_stop is not None and should_stop():
             return False
-        alpha = i / steps
-        robot.command_joint_pos((1.0 - alpha) * start + alpha * target)
-        time.sleep(duration_s / steps)
-    return True
+        alpha = min(i / steps, 1.0)
+        desired = (1.0 - alpha) * start + alpha * target
+        if tracking_band is not None:
+            measured = np.asarray(robot.get_joint_pos(), dtype=np.float64)
+            if measured.shape != start.shape or not np.isfinite(measured).all():
+                raise RuntimeError("Invalid joint feedback during pose move")
+            if max_joint_speed is not None:
+                step = speed * dt
+                desired = command + np.clip(desired - command, -step, step)
+            desired = np.clip(desired, measured - tracking_band, measured + tracking_band)
+        command = desired
+        robot.command_joint_pos(command.copy())
+        time.sleep(dt)
+        if i >= steps and (tracking_band is None or np.allclose(command, target, atol=1e-9, rtol=0)):
+            return True
+    raise RuntimeError("Tracking limit prevented reaching the requested pose")
 
 
 def easeInOutQuad(t):

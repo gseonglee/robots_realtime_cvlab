@@ -3,7 +3,7 @@ version: "1"
 # CVLAB rig: bimanual YAM deployment of MolmoAct2 (allenai/MolmoAct2-BimanualYAM
 # or a LeRobot fine-tune of it).
 #
-#   terminal 1:  <lerobot>/.venv/bin/python scripts/serve_molmoact2.py --num-steps 8 [--checkpoint <dir>]
+#   terminal 1:  <lerobot>/.venv/bin/python scripts/serve_molmoact2.py --num-steps 10 [--checkpoint <dir>]
 #                (wait for "Ready: ws://127.0.0.1:8012")
 #   terminal 2:  uv run rr-session configs/yam/yam_bimanual_molmoact2_policy_cvlab.yaml
 #
@@ -11,8 +11,8 @@ version: "1"
 # again holds the pose, [q] folds the arms back to zero and exits. Always leave
 # with [q]: closing the terminal or `kill` drops the arms where they are.
 #
-# --num-steps 8 (default 10) keeps inference on the RTX 3090 shorter than the
-# part of a chunk that is executed; at 10 the arms pause briefly between chunks.
+# 10 flow steps match the released checkpoint. On a slow server the
+# policy may run out of actions and wait for the next chunk.
 #
 # Same node graph as yam_bimanual_openpi_policy_cvlab.yaml. What differs is what
 # MolmoAct2 needs: a language prompt, uncropped 16:9 frames, 30-step chunks with
@@ -46,6 +46,10 @@ nodes:
       # Plain `async` also runs (~0.3 s per inference) but only blends that jump.
       inference_mode: async_rtc
       inference_timeout_s: 1.0  # one action horizon at 30 Hz
+      rtc_execution_horizon: 20           # capped by the unconsumed prefix length
+      # LeRobot RTC replaces the future directly after time alignment.
+      min_smoothed_actions: 0
+      max_smoothed_actions: 0
       rtc_trigger_remaining: 20            # same as run_policy.sh --inference.queue_threshold
       rtc_max_guidance_weight: 10.0        # LeRobot's default
       # MolmoAct2 was trained on the full 16:9 view and resizes it itself.
@@ -68,10 +72,10 @@ nodes:
     cmd_topic: molmoact2_policy/left_pos
     poll_freq: 200
     ramp_duration_s: 1.5
-    # Speed cap: 6 joints in rad/s, gripper in strokes/s. The policy asks for up
-    # to ~5.7 rad/s. Keep it low until you trust the checkpoint, then raise it.
+    # Arm speed 17 deg/s in radians, gripper 4 strokes/s. Tracking applies to arm joints only.
     command_timeout_s: 0.15  # stop tracking after 150 ms without a fresh command
-    max_joint_speed: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0]
+    max_joint_speed: [0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 4.0]
+    max_tracking_error_deg: 8.5
     # Start pose = the home pose of yam_bimanual_yam_leader_cvlab.yaml, so data
     # collected with that config starts where the policy starts. Change it if
     # your training episodes start elsewhere. 7th value is the gripper in
@@ -88,7 +92,8 @@ nodes:
     poll_freq: 200
     ramp_duration_s: 1.5
     command_timeout_s: 0.15  # stop tracking after 150 ms without a fresh command
-    max_joint_speed: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0]
+    max_joint_speed: [0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 0.29670597283903605, 4.0]
+    max_tracking_error_deg: 8.5
     startup_joint_pos: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.98]
     startup_duration_s: 2.0
     shutdown_joint_pos: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.98]

@@ -100,8 +100,8 @@ three modes (`sync`, `async`, `async_rate_limited`) work as before.
 | `inference_mode` | picks the async / sync / RTC path | `async_rate_limited` | set `async_rtc` to enable RTC |
 | `action_horizon` | chunk length (must match server) | `30` | match the server's `action_horizon` |
 | `inference_interval_s` | universal rate cap for any async mode | `0.5` | set lower for slower GPUs; `None` for flat-out |
-| `min_smoothed_actions` / `max_smoothed_actions` | client-side linear blend at chunk boundary | `1` / `8` | redundant when RTC is on — leave defaults |
-| `rtc_execution_horizon` | overrides the "real prefix length" the server is told | `None` (auto = length of prefix tail) | rarely needed; auto is usually right |
+| `min_smoothed_actions` / `max_smoothed_actions` | client-side linear blend at chunk boundary | `1` / `8` | set both to zero for direct replacement, as in the CVLAB MolmoAct2 config |
+| `rtc_execution_horizon` | caps guidance at the number of real unconsumed actions or the configured horizon, whichever is smaller | `None` (auto = length of prefix tail) | rarely needed; auto is usually right |
 | `rtc_max_guidance_weight` | upper clamp on server's guidance weight | `None` (server default `2.0`) | lower if arm is jerky, raise if RTC barely tracks the prefix |
 | `rtc_consumer_rate_hz` | converts ms inference latency → `inference_delay` ticks | `30.0` | match your `poll_freq` |
 | `rtc_debug` | client chunk-jump log per merge | `False` | turn on while tuning |
@@ -124,7 +124,7 @@ One line per chunk merge:
 ```
 [AsyncDiffusionAgent.rtc] chunk-jump  full_norm=0.0432  arm_norm=0.0401
     consumed_during_inference=4  infer_dt=180ms  server_chunk_len=30  new_len=26
-    delay_ema_ticks=5.4
+    delay_est_ticks=5.4
 ```
 
 | field | healthy | bad |
@@ -132,8 +132,10 @@ One line per chunk merge:
 | `arm_norm` | `< 0.1 rad` | `> 0.3 rad` = arm will jump visibly |
 | `consumed_during_inference` | `5–15` ticks at 30 Hz / 0.5 s inference | approaching `action_horizon` = inference is too slow |
 | `infer_dt` | stable once warm (~100–500 ms) | growing or erratic = JIT recompilation or server stall |
-| `new_len` | ≈ `action_horizon − consumed_during_inference` | `<= 2` = degenerate merge skipped (see "known caveats") |
-| `delay_ema_ticks` | should stabilize within the first ~5 inferences | unbounded growth = inference getting slower |
+| `trimmed` | smaller of consumed actions and elapsed ticks rounded up | a whole expired chunk is discarded |
+| `new_len` | `server_chunk_len − trimmed` | a short tail may run out before the next response |
+| `empty_polls` | 0 | number of control ticks without a fresh action after buffer exhaustion |
+| `delay_est_ticks` | should stabilize within the first ~5 inferences | unbounded growth = inference getting slower |
 
 ### Server (`RTC_DEBUG=1` env var)
 
@@ -173,11 +175,12 @@ ints, so their value changes don't recompile.
 
 ### 1. First RTC inference is slow
 
-The `sample_actions_rtc` JIT compile takes ~5–10 s on first call (fresh
-trace of a different code path from the non-RTC denoiser). During that
-time the consumer drains the existing chunk; the degenerate-short-chunk
-guard in `_action_loop` detects this (`new_len < 2`) and keeps the old
-buffer rather than swapping in a length-1 stub.
+An OpenPI JIT compilation can outlast the current chunk. After the last
+action is consumed, the RTC client logs the first empty poll and stops
+publishing commands until it has a new action. The robot node may still
+track the most recent target until its command timeout. The CVLAB MolmoAct2
+config sets this timeout to 150 ms. Its server warms up both inference
+paths before accepting connections.
 
 ### 2. Prefix-weight schedules
 
@@ -246,7 +249,7 @@ the fix is to slice `prefix_weights` to only apply to the first
 | `sync` | no | yes (during every chunk swap) | hard swap; no client blend |
 | `async` | no | no | client linear blend of `num_smoothed = consumed_during_inference` actions |
 | `async_rate_limited` | no | no | client blend, rate-capped |
-| `async_rtc` | **yes** | no | **server-side model guidance** + (redundant) client blend |
+| `async_rtc` | **yes** | no | server guidance with optional client blending |
 
 ## File index
 

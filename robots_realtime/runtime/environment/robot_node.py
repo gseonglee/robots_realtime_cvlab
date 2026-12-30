@@ -100,6 +100,8 @@ class RobotNode(Node):
                    If None the node runs in read-only mode.
         command_timeout_s: Maximum age in seconds of a published command.
                    None disables the watchdog. Publisher and robot must share a clock.
+        max_tracking_error_deg: Optional per-joint position error bound in degrees.
+                   Excludes the gripper identified by the driver.
         home_joint_pos: Pose the TUI's [h] key drives to. Falls back to
                    startup_joint_pos; homing is skipped when both are None.
         writer:    Optional Writer injected at construction for recording.
@@ -133,6 +135,7 @@ class RobotNode(Node):
         command_timeout_s: float | None = None,
         debug_trace: bool | str | None = None,
         writer=None,
+        max_tracking_error_deg: float | None = None,
         **kwargs,
     ) -> None:
         self.subscribed_topics = [cmd_topic] if cmd_topic else []
@@ -176,6 +179,11 @@ class RobotNode(Node):
         # per second (arm joints in rad/s, gripper in strokes/s). None = no cap,
         # 0 = that element never moves.
         self._max_joint_speed = _parse_max_joint_speed(max_joint_speed)
+        self._tracking_band: np.ndarray | None = None
+        self._max_tracking_error_deg = max_tracking_error_deg
+        if max_tracking_error_deg is not None:
+            if not np.isfinite(max_tracking_error_deg) or max_tracking_error_deg <= 0:
+                raise ValueError("max_tracking_error_deg must be finite and positive")
         if self._max_joint_speed is not None and shutdown_joint_pos is not None:
             # Allow a speed-limited park to outlast the default 3 s process timeout.
             self.stop_timeout = max(30.0, shutdown_duration_s + 2.0)
@@ -285,19 +293,33 @@ class RobotNode(Node):
                 )
             self._robot = _instantiate_from_target_yaml(self._robot_config)
 
-        if self._cmd_topic and hasattr(self._robot, "get_joint_pos"):
+        if (self._cmd_topic or self._max_tracking_error_deg is not None) and hasattr(self._robot, "get_joint_pos"):
             self._command_shape = np.shape(self._robot.get_joint_pos())
-        if self._max_joint_speed is not None:
+        if self._max_joint_speed is not None or self._max_tracking_error_deg is not None:
             if self._command_shape:
                 self._check_speed_length(self._command_shape[0], "the robot's joint vector")
             info = self._robot.get_robot_info() if hasattr(self._robot, "get_robot_info") else {}
+            if self._max_tracking_error_deg is not None:
+                if not self._command_shape or len(self._command_shape) != 1:
+                    raise ValueError("Tracking limits require a joint position vector")
+                self._tracking_band = np.full(self._command_shape, np.deg2rad(self._max_tracking_error_deg))
+                if info.get("gripper_index") is not None:
+                    self._tracking_band[info["gripper_index"]] = np.inf
             if info.get("joint_limits") is not None:
                 self._joint_limits = np.asarray(info["joint_limits"], dtype=np.float64)
 
         if self._startup_joint_pos is not None:
             print(f"[{self.name}] Moving to startup pose over {self._startup_duration_s:.1f}s")
-            interpolate_joints(self._robot, self._startup_joint_pos, self._startup_duration_s,
-                               max_joint_speed=self._max_joint_speed)
+            try:
+                interpolate_joints(
+                    self._robot, self._startup_joint_pos, self._startup_duration_s,
+                    max_joint_speed=self._max_joint_speed, tracking_band=self._tracking_band,
+                )
+            except Exception:
+                # Node.run only enters its cleanup block after setup succeeds.
+                if hasattr(self._robot, "stop"):
+                    self._robot.stop()
+                raise
             print(f"[{self.name}] Startup pose reached")
 
         self._trace_open()
@@ -411,7 +433,7 @@ class RobotNode(Node):
                     else:
                         alpha = max(0.0, alpha)
                         applied = (1.0 - alpha) * self._ramp_seed + alpha * target
-                if self._max_joint_speed is not None:
+                if self._max_joint_speed is not None or self._tracking_band is not None:
                     applied = self._limit_speed(applied, now)
                 if applied is not None:
                     self._robot.command_joint_pos(applied)
@@ -476,17 +498,27 @@ class RobotNode(Node):
             target = target.copy()
             target[:n] = np.clip(target[:n], self._joint_limits[:, 0], self._joint_limits[:, 1])
         dt = min(now - self._limited_t, _MAX_LIMITER_DT_S)
-        # First command, or the first one after a pause: start from the actual pose.
-        if self._limited_cmd is None:
-            self._limited_cmd = self._actual_joint_pos(target.shape)
-            if self._limited_cmd is None:
+        # Feedback is needed every tick when tracking is bounded, even
+        # when the policy is still publishing the same target.
+        if self._limited_cmd is None or self._tracking_band is not None:
+            measured = self._actual_joint_pos(target.shape)
+            if measured is None:
+                self._reset_motion()
                 if not self._pose_warned:
                     self._pose_warned = True
-                    print(f"[{self.name}] cannot read a joint pose of shape {target.shape}; not commanding the arm")
+                    print(f"[{self.name}] invalid joint feedback, holding position")
                 return None
-            dt = 0.0
-        step = self._max_joint_speed * dt
-        limited = self._limited_cmd + np.clip(target - self._limited_cmd, -step, step)
+            if self._limited_cmd is None:
+                self._limited_cmd = measured
+                dt = 0.0
+        limited = target
+        if self._max_joint_speed is not None:
+            step = self._max_joint_speed * dt
+            limited = self._limited_cmd + np.clip(target - self._limited_cmd, -step, step)
+        if self._tracking_band is not None:
+            # As in LeRobot, the measured-position bound takes precedence
+            # if an external displacement puts the old command out of band.
+            limited = np.clip(limited, measured - self._tracking_band, measured + self._tracking_band)
         if not np.isfinite(limited).all():
             self._reset_motion()
             return None
@@ -511,7 +543,7 @@ class RobotNode(Node):
         try:
             reached = interpolate_joints(
                 self._robot, target, self._home_duration_s, should_stop=lambda: self._home_abort,
-                max_joint_speed=self._max_joint_speed,
+                max_joint_speed=self._max_joint_speed, tracking_band=self._tracking_band,
             )
             print(f"[{self.name}] {'Home pose reached' if reached else 'Homing cut short by shutdown'}")
         finally:
@@ -523,8 +555,10 @@ class RobotNode(Node):
         if self._shutdown_joint_pos is not None and self._robot is not None:
             print(f"[{self.name}] Parking at shutdown pose over {self._shutdown_duration_s:.1f}s")
             try:
-                interpolate_joints(self._robot, self._shutdown_joint_pos, self._shutdown_duration_s,
-                                   max_joint_speed=self._max_joint_speed)
+                interpolate_joints(
+                    self._robot, self._shutdown_joint_pos, self._shutdown_duration_s,
+                    max_joint_speed=self._max_joint_speed, tracking_band=self._tracking_band,
+                )
                 print(f"[{self.name}] Shutdown pose reached")
             except Exception as exc:
                 print(f"[{self.name}] Failed to park at shutdown pose: {exc}")
@@ -554,6 +588,7 @@ class RobotNode(Node):
             "ramp_duration_s",
             "resume_gap_s",
             "max_joint_speed",
+            "max_tracking_error_deg",
             "command_timeout_s",
             "debug_trace",
         ):

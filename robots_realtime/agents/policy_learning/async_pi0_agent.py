@@ -23,15 +23,9 @@ Five inference modes (``inference_mode`` kwarg):
     async               — background thread, runs inference flat-out by default.
     async_rate_limited  — background thread, rate-capped (``inference_interval_s``
                           REQUIRED).
-    async_rtc           — background thread + Real-Time Chunking, using
-                          the paper-correct SCHEDULED cadence: one inference
-                          per chunk cycle, triggered when the buffer has
-                          ≈ d_est actions remaining (d_est = rolling-EMA
-                          inference latency in consumer ticks). When the
-                          chunk lands, the old buffer has drained to ~0
-                          remaining and the new chunk's [d_actual:] tail
-                          replaces it seamlessly. Matches LeRobot's
-                          ActionQueue replace-on-merge semantics.
+    async_rtc           — refill near the configured threshold, guide with
+                          outstanding actions and trim only actions consumed
+                          during inference. An empty buffer emits no command.
     temporal_ensemble   — ACT-paper inference scheme (Zhao et al.) — synchronous
                           and paper-faithful. One inference per consumer tick,
                           blocking. At tick ``t`` every overlapping chunk
@@ -58,6 +52,7 @@ imported without ``openpi_client`` being installed — it's only required when
 the agent is actually instantiated.
 """
 
+import math
 import threading
 import time
 from collections import deque
@@ -267,6 +262,10 @@ class AsyncDiffusionAgent(PolicyAgent):
                 f"min_smoothed_actions ({min_smoothed_actions}) cannot exceed "
                 f"max_smoothed_actions ({max_smoothed_actions})"
             )
+        if rtc_execution_horizon is not None and rtc_execution_horizon <= 0:
+            raise ValueError("rtc_execution_horizon must be positive")
+        if not np.isfinite(rtc_consumer_rate_hz) or rtc_consumer_rate_hz <= 0:
+            raise ValueError("rtc_consumer_rate_hz must be finite and positive")
         if rtc_trigger_remaining < 0:
             raise ValueError(f"rtc_trigger_remaining must be >= 0; got {rtc_trigger_remaining}")
 
@@ -364,7 +363,8 @@ class AsyncDiffusionAgent(PolicyAgent):
         self._plain_delay_ticks: float = 0.0
         self._rtc_max_guidance_weight = rtc_max_guidance_weight
         self._rtc_debug = bool(rtc_debug)
-        self._rtc_last_tail: np.ndarray | None = None   # for client-side chunk-jump log
+        self._last_emitted: np.ndarray | None = None
+        self._empty_polls = 0
 
         # Temporal-ensemble state. Deque of (emit_tick, chunk) sorted oldest-first;
         # ``self._te_tick`` is the absolute consumer tick (advances per call to
@@ -686,18 +686,8 @@ class AsyncDiffusionAgent(PolicyAgent):
                 self._stop.wait(_INFER_RETRY_S)
                 continue
 
-            # SCHEDULED trigger for RTC (paper-correct pattern, matches
-            # LeRobot's intended ActionQueue cadence):
-            #
-            # In async_rtc, fire inference exactly ONCE per chunk cycle,
-            # at the moment the remaining buffer has ≈ d_est actions left.
-            # That way, when the new chunk lands after d_actual ticks, the
-            # consumer has drained the old chunk down to ~0 remaining and
-            # we swap in the new chunk's [d_actual:] tail seamlessly.
-            #
-            # Non-RTC async modes stay flat-out / rate-capped (no trigger
-            # gate) since they don't send a prefix and have no cycle to
-            # align with.
+            # A single producer replaces the buffer. Only the consumer can
+            # advance its cursor while a request is in flight.
             if (
                 self._rtc_enabled
                 and not self._paused
@@ -706,7 +696,7 @@ class AsyncDiffusionAgent(PolicyAgent):
             ):
                 # Always leave a minimum safety margin so a first-inference
                 # JIT-compile stall doesn't drain the chunk past empty.
-                d_est = max(self._rtc_trigger_remaining, round(self._rtc_delay_estimate()))
+                d_est = max(self._rtc_trigger_remaining, math.ceil(self._rtc_delay_estimate()))
                 while not self._stop.is_set() and not self._paused:
                     with self.action_lock:
                         la = self.last_actions
@@ -724,6 +714,7 @@ class AsyncDiffusionAgent(PolicyAgent):
                 epoch = self._epoch
                 planned_paused = self._paused
                 start_inference_action_counter = self.action_counter
+                submitted_at = time.monotonic()
                 # RTC: capture the unexecuted tail of the current chunk as the
                 # prefix we want the server to stay coherent with.
                 # Not while paused: nothing is being executed then, and following
@@ -759,30 +750,18 @@ class AsyncDiffusionAgent(PolicyAgent):
 
             if rtc_prefix is not None and real_prefix_len > 0:
                 current_obs["action_prefix"] = rtc_prefix
-                current_obs["inference_delay"] = round(self._rtc_delay_estimate())
+                current_obs["inference_delay"] = math.ceil(self._rtc_delay_estimate())
                 # Tell the server how many of the T positions actually represent
                 # committed future actions; the rest are padding that should
                 # not be guided toward.
-                current_obs["execution_horizon"] = (
-                    int(self._rtc_execution_horizon)
-                    if self._rtc_execution_horizon is not None
-                    else real_prefix_len
+                current_obs["execution_horizon"] = min(
+                    real_prefix_len, self._rtc_execution_horizon or real_prefix_len
                 )
                 if self._rtc_max_guidance_weight is not None:
                     current_obs["max_guidance_weight"] = float(self._rtc_max_guidance_weight)
                 if self._rtc_debug:
                     current_obs["rtc_debug"] = True
 
-            # Snapshot the last action we'll be playing before this inference
-            # returns — used to measure the chunk-jump at merge time below.
-            self._rtc_last_tail = None
-            if self._rtc_debug:
-                with self.action_lock:
-                    if self.last_actions is not None and not planned_paused:
-                        tail_idx = min(self.action_counter + 1, self.last_actions.shape[0] - 1)
-                        self._rtc_last_tail = self.last_actions[tail_idx].copy()
-
-            t_infer_start = time.monotonic()
             try:
                 inferred_action = np.asarray(self._websocket_client_policy.infer(current_obs)["actions"])
                 width = 28 if self.use_joint_state_as_action else 14
@@ -793,7 +772,7 @@ class AsyncDiffusionAgent(PolicyAgent):
                 self._on_infer_error(exc)
                 self._stop.wait(_INFER_RETRY_S)
                 continue
-            infer_dt_s = time.monotonic() - t_infer_start
+            infer_dt_s = time.monotonic() - submitted_at
 
             if self._rtc_enabled:
                 self._record_delay(infer_dt_s, with_prefix="action_prefix" in current_obs)
@@ -805,6 +784,7 @@ class AsyncDiffusionAgent(PolicyAgent):
                         # align, nothing to blend with.
                         self.last_actions = inferred_action
                         self.action_counter = 0
+                        self._empty_polls = 0
                 idle_until = time.monotonic() + _PAUSED_REPLAN_GAP_S
                 while self._paused and not self._stop.is_set() and time.monotonic() < idle_until:
                     time.sleep(0.005)
@@ -813,74 +793,7 @@ class AsyncDiffusionAgent(PolicyAgent):
             with self.action_lock:
                 if epoch != self._epoch:
                     continue
-                complete_inference_action_counter = self.action_counter
-                consumed_during_inference = max(0, complete_inference_action_counter - start_inference_action_counter)
-
-                # Time-align the new chunk: skip its first `consumed_during_inference`
-                # actions so index 0 corresponds to the consumer's current tick. If
-                # inference took longer than the server's chunk (rare but possible
-                # when latency >> action_horizon / poll_freq), we can't time-align;
-                # fall back to starting at index 0 rather than producing an empty slice.
-                server_chunk_len = inferred_action.shape[0]
-                skip = consumed_during_inference
-                if skip >= server_chunk_len:
-                    print(
-                        f"[AsyncDiffusionAgent] inference latency ({skip} ticks) >= server chunk "
-                        f"length ({server_chunk_len}); can't time-align, resetting to chunk head"
-                    )
-                    skip = 0
-                new_action = inferred_action[skip:]
-
-                if self.last_actions is None:
-                    self.last_actions = new_action
-                elif new_action.shape[0] < 2 and self.last_actions.shape[0] >= 2:
-                    # Degenerate new chunk (inference was so slow the time-align
-                    # skip ate almost everything — typically the first RTC call
-                    # while the server JIT compiles the sample_actions_rtc
-                    # graph, ~10s on a cold start). Commit the sacrifice: hold
-                    # the existing buffer, repeat its last action until the
-                    # next (now-warm) inference lands. Avoids an IndexError in
-                    # select_action and a worse 'held empty chunk' behaviour.
-                    print(
-                        f"[AsyncDiffusionAgent] discarding length-{new_action.shape[0]} chunk "
-                        f"(consumed_during_inference={consumed_during_inference}, "
-                        f"infer_dt={infer_dt_s*1e3:.0f}ms) — keeping old buffer"
-                    )
-                    # Don't reset counter; keep repeating the old buffer's tail.
-                else:
-                    remaining_actions = self.last_actions[self.action_counter :]
-                    # Dynamic blend length: scale with how many actions the consumer
-                    # dequeued during inference (i.e. with inference latency). Slower
-                    # inference → staler old chunk → more blending needed. Clamped by
-                    # [min_smoothed_actions, max_smoothed_actions] and by the lengths
-                    # of both arrays being blended.
-                    target = min(consumed_during_inference, self.max_smoothed_actions)
-                    num_smoothed = max(self.min_smoothed_actions, target)
-                    num_smoothed = min(num_smoothed, remaining_actions.shape[0], new_action.shape[0])
-                    if num_smoothed > 0:
-                        weights = np.linspace(1.0 / num_smoothed, 1.0, num_smoothed).reshape(-1, 1)
-                        smoothed = weights * new_action[:num_smoothed] + (1.0 - weights) * remaining_actions[:num_smoothed]
-                        self.last_actions = np.concatenate([smoothed, new_action[num_smoothed:]], axis=0)
-                    else:
-                        self.last_actions = new_action
-                    self.action_counter = 0
-
-                # Client-side RTC diagnostics: how far is the first action of
-                # the new chunk from the last action we were about to play?
-                # Big jumps are what cause "arm shoots forward" — RTC should
-                # keep this small when it's working.
-                if self._rtc_debug and self._rtc_last_tail is not None:
-                    new_head = np.asarray(new_action[0])
-                    jump = new_head - self._rtc_last_tail
-                    arm_norm = float(np.linalg.norm(jump[:6])) if jump.shape[0] >= 6 else float("nan")
-                    full_norm = float(np.linalg.norm(jump))
-                    print(
-                        f"[AsyncDiffusionAgent.rtc] chunk-jump  full_norm={full_norm:.4f}  "
-                        f"arm_norm={arm_norm:.4f}  consumed_during_inference={consumed_during_inference}  "
-                        f"infer_dt={infer_dt_s*1e3:.0f}ms  "
-                        f"server_chunk_len={server_chunk_len}  new_len={new_action.shape[0]}  "
-                        f"delay_est_ticks={self._rtc_delay_estimate():.1f}"
-                    )
+                self._merge_chunk(inferred_action, start_inference_action_counter, infer_dt_s)
 
             # Rate cap. async_rtc paces itself via the scheduled trigger at
             # the top of the loop (one inference per chunk cycle), so the
@@ -889,6 +802,42 @@ class AsyncDiffusionAgent(PolicyAgent):
             if self.inference_interval_rate is not None and not self._rtc_enabled:
                 self.inference_interval_rate.sleep()
             # else: flat-out, loop back immediately.
+
+    def _merge_chunk(self, actions: np.ndarray, start_cursor: int, infer_dt_s: float) -> None:
+        """Replace the future of the current plan. Caller holds action_lock."""
+        consumed = max(0, self.action_counter - start_cursor)
+        skip = consumed
+        if self._rtc_enabled:
+            # LeRobot ActionQueue.merge caps measured delay by actual progress.
+            # Polls while the queue is empty do not commit another action.
+            skip = min(consumed, math.ceil(infer_dt_s * self._rtc_consumer_rate_hz))
+        if skip >= len(actions):
+            # No usable continuation. Never replay the head of an expired plan.
+            print(f"[AsyncDiffusionAgent] discarding exhausted chunk ({skip=} length={len(actions)})")
+            return
+
+        future = actions[skip:]
+        if self.last_actions is not None:
+            remaining = self.last_actions[self.action_counter:]
+            count = min(max(self.min_smoothed_actions, consumed), self.max_smoothed_actions)
+            count = min(count, len(remaining), len(future))
+            if count:
+                weights = np.linspace(1.0 / count, 1.0, count)[:, None]
+                blend = weights * future[:count] + (1.0 - weights) * remaining[:count]
+                future = np.concatenate([blend, future[count:]], axis=0)
+
+        self.last_actions = future
+        self.action_counter = 0
+        if self._rtc_debug and self._last_emitted is not None:
+            jump = future[0] - self._last_emitted
+            print(
+                f"[AsyncDiffusionAgent.rtc] chunk-jump  full_norm={np.linalg.norm(jump):.4f}  "
+                f"arm_norm={np.linalg.norm(jump[:6]):.4f}  consumed_during_inference={consumed}  "
+                f"trimmed={skip}  empty_polls={self._empty_polls}  infer_dt={infer_dt_s*1e3:.0f}ms  "
+                f"server_chunk_len={len(actions)}  new_len={len(future)}  "
+                f"delay_est_ticks={self._rtc_delay_estimate():.1f}"
+            )
+        self._empty_polls = 0
 
     def _rtc_delay_estimate(self) -> float:
         """Expected latency of the next RTC request, in consumer ticks."""
@@ -951,26 +900,17 @@ class AsyncDiffusionAgent(PolicyAgent):
         with self.action_lock:
             if self._server_lost or self.last_actions is None or self._stop.is_set():
                 return None
-            # Cap by the CURRENT buffer length, not action_horizon — a slow
-            # inference (e.g. first-RTC-call JIT compile, 10s) plus the
-            # time-align skip can leave self.last_actions much shorter than
-            # action_horizon. Capping by action_horizon would index out of
-            # bounds on the short buffer and crash the subprocess.
-            buf_len = self.last_actions.shape[0]
-            idx = min(self.action_counter, buf_len - 1)
-            action = self.last_actions[idx]
-            if self.action_counter >= buf_len - 1:
-                # Inference lagging — hold the final action of the current
-                # buffer (we're repeating until a new chunk lands).
-                if self.action_counter == buf_len - 1:
-                    print(
-                        f"[AsyncDiffusionAgent] inference lag — repeating action at "
-                        f"counter {self.action_counter} (buf_len={buf_len}, "
-                        f"action_horizon={self.action_horizon})"
-                    )
-            else:
-                self.action_counter += 1
-        return action
+            if self.action_counter >= len(self.last_actions):
+                self._empty_polls += 1
+                if self._empty_polls == 1:
+                    print(f"[AsyncDiffusionAgent] inference lag — buffer exhausted ({self.action_counter} actions)")
+                # Do not refresh the robot watchdog with an old RTC target.
+                # Other async policies retain their previous hold-last behavior.
+                return None if self._rtc_enabled else self.last_actions[-1]
+            action = self.last_actions[self.action_counter]
+            self.action_counter += 1
+            self._last_emitted = action
+            return action
 
     # ------------------------------------------------------------------ #
     # Lifecycle
@@ -1007,6 +947,8 @@ class AsyncDiffusionAgent(PolicyAgent):
         """Forget every buffered prediction. Call with action_lock held."""
         self.last_actions = None
         self.action_counter = 0
+        self._empty_polls = 0
+        self._last_emitted = None
         self._te_chunks.clear()
         self._te_tick = 0
         self._te_latest_chunk = None

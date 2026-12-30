@@ -306,7 +306,10 @@ def main() -> None:
         executor.submit(model.warm_up).result()
         name = args.policy_name or default_policy_name(args.checkpoint)
         logger.info("policy_name=%r", name)
-        metadata = {"policy_name": name, "checkpoint": args.checkpoint, "action_horizon": model.horizon}
+        metadata = {
+            "policy_name": name, "checkpoint": args.checkpoint, "action_horizon": model.horizon,
+            "num_steps": args.num_steps,
+        }
         try:
             asyncio.run(serve(model, executor, metadata, args.host, args.port))
         except KeyboardInterrupt:
