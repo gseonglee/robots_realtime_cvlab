@@ -48,6 +48,11 @@ Five inference modes (``inference_mode`` kwarg):
 flat-out). Useful with fast GPUs where flat-out inference re-infers so quickly
 that chunks overlap almost entirely.
 
+While the session is paused (``set_paused``) every mode does the same thing: no
+joint commands, no action consumed, and a fresh plan from the live observation
+about once a second. It feeds the viewer's preview, and in the async modes it is
+also the plan that execution starts with at resume.
+
 OpenPI client imports are done lazily inside ``__init__`` so this module can be
 imported without ``openpi_client`` being installed — it's only required when
 the agent is actually instantiated.
@@ -69,7 +74,13 @@ from robots_realtime.robots.utils import Rate
 InferenceMode = Literal["sync", "async", "async_rate_limited", "async_rtc", "temporal_ensemble"]
 _ASYNC_MODES = ("async", "async_rate_limited", "async_rtc")
 
-ImagePreprocess = Literal["center_crop", "pad"]
+# Idle time between two inferences while the session is paused. Nothing is executed
+# then, so planning only has to keep the preview and the plan used at resume recent.
+_PAUSED_REPLAN_GAP_S = 0.5
+# Wait after a failed inference before trying again.
+_INFER_RETRY_S = 1.0
+
+ImagePreprocess = Literal["center_crop", "pad", "none"]
 
 
 def _center_crop_and_resize(img: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
@@ -195,6 +206,10 @@ class AsyncDiffusionAgent(PolicyAgent):
         # steps coherent with what the robot is already committed to execute.
         rtc_execution_horizon: int | None = None,
         rtc_consumer_rate_hz: float = 30.0,
+        # Fire the next RTC inference once this many actions are left (or the
+        # estimated latency, if that is longer). Set it above the latency in
+        # ticks so that a slow inference does not run the buffer dry.
+        rtc_trigger_remaining: int = 5,
         # Upper clamp on the RTC guidance weight (server side). Leave at the
         # server's default (1.0) unless you've tuned a specific policy. Higher
         # values amplify the prefix-tracking correction — too high and the
@@ -219,9 +234,14 @@ class AsyncDiffusionAgent(PolicyAgent):
         #                  then resize. Discards peripheral FOV. PI
         #                  YAM checkpoints use this.
         #   "pad":         preserve full FOV, letterbox with black bars.
+        #   "none":        send the frame as published by the CameraNode; the
+        #                  server does its own resizing. MolmoAct2 uses this.
         # Mismatch = the model sees out-of-distribution inputs (black bars
         # or wrong FOV) and can produce unsafe actions.
         image_preprocess: ImagePreprocess = "center_crop",
+        # Language instruction, sent as ``prompt`` with every request. ``None``
+        # omits it (the server then uses its own default, if it has one).
+        prompt: str | None = None,
     ) -> None:
         # Validate config first — user-error (bad mode) should surface before
         # env-error (missing openpi_client).
@@ -230,11 +250,12 @@ class AsyncDiffusionAgent(PolicyAgent):
             raise ValueError(
                 f"inference_mode must be one of {valid_modes}; got {inference_mode!r}"
             )
-        if image_preprocess not in ("center_crop", "pad"):
+        if image_preprocess not in ("center_crop", "pad", "none"):
             raise ValueError(
-                f"image_preprocess must be 'center_crop' or 'pad'; got {image_preprocess!r}"
+                f"image_preprocess must be 'center_crop', 'pad' or 'none'; got {image_preprocess!r}"
             )
         self._image_preprocess: ImagePreprocess = image_preprocess
+        self._prompt = prompt
         if inference_mode == "async_rate_limited" and (inference_interval_s is None or inference_interval_s <= 0):
             raise ValueError("inference_mode='async_rate_limited' requires inference_interval_s > 0")
         if min_smoothed_actions < 0 or max_smoothed_actions < 0:
@@ -244,6 +265,8 @@ class AsyncDiffusionAgent(PolicyAgent):
                 f"min_smoothed_actions ({min_smoothed_actions}) cannot exceed "
                 f"max_smoothed_actions ({max_smoothed_actions})"
             )
+        if rtc_trigger_remaining < 0:
+            raise ValueError(f"rtc_trigger_remaining must be >= 0; got {rtc_trigger_remaining}")
 
         # Lazy import — openpi_client is an optional dep; keeps this module
         # importable for module registry / tests without the client installed.
@@ -265,18 +288,26 @@ class AsyncDiffusionAgent(PolicyAgent):
         self._last_display_images: Dict[str, np.ndarray] = {}
 
         self.use_joint_state_as_action = use_joint_state_as_action
-        self._websocket_client_policy = _websocket_client_policy.WebsocketClientPolicy(host=ip, port=port)
         # Wrap infer() to observe server-reported inference time on every real
         # server hit. In sync mode the ActionChunkBroker calls this once per
         # chunk; in async modes the _action_loop calls it directly. This is the
         # ground-truth inference rate regardless of which path is active.
         self._infer_timer = _InferTimingReporter(name=f"{type(self).__name__}")
-        _raw_infer = self._websocket_client_policy.infer
-        def _infer_instrumented(obs, _raw=_raw_infer, _rep=self._infer_timer):
-            response = _raw(obs)
-            _rep.record(response.get("server_timing") or {})
-            return response
-        self._websocket_client_policy.infer = _infer_instrumented
+
+        def _connect():
+            client = _websocket_client_policy.WebsocketClientPolicy(host=ip, port=port)
+
+            def _infer_instrumented(obs, _raw=client.infer, _rep=self._infer_timer):
+                response = _raw(obs)
+                _rep.record(response.get("server_timing") or {})
+                return response
+
+            client.infer = _infer_instrumented
+            return client
+
+        self._connect = _connect
+        self._websocket_client_policy = _connect()
+        self._server_lost = False
 
         self.action_horizon = action_horizon
         self.inference_mode: InferenceMode = inference_mode
@@ -301,13 +332,26 @@ class AsyncDiffusionAgent(PolicyAgent):
         self._obs: Dict[str, Any] | None = None
         self.action_counter = 0
         self._stop = threading.Event()
+        # Session pause, reported by AgentNode through set_paused(). Guarded by
+        # action_lock together with the epoch, which changes whenever an inference
+        # already in flight must not be used any more (pause, resume, reset).
+        self._paused = False
+        self._epoch = 0
+        # Plan shown while paused in the modes without a background thread.
+        self._preview_chunk: np.ndarray | None = None
+        self._preview_t: float | None = None
 
         # RTC state — derived directly from inference_mode.
         self._rtc_enabled = inference_mode == "async_rtc"
         self._rtc_execution_horizon = rtc_execution_horizon
         self._rtc_consumer_rate_hz = float(rtc_consumer_rate_hz)
-        self._rtc_delay_ema_ticks: float = 0.0   # exponential moving average
+        self._rtc_trigger_remaining = int(rtc_trigger_remaining)
+        # Moving average over RTC requests only; None until the first one lands.
+        self._rtc_delay_ema_ticks: float | None = None
         self._rtc_delay_ema_alpha: float = 0.3
+        # Latency of the last request without a prefix. Those are faster, so they
+        # stay out of the average, but it is the best guess for the first RTC request.
+        self._plain_delay_ticks: float = 0.0
         self._rtc_max_guidance_weight = rtc_max_guidance_weight
         self._rtc_debug = bool(rtc_debug)
         self._rtc_last_tail: np.ndarray | None = None   # for client-side chunk-jump log
@@ -356,6 +400,10 @@ class AsyncDiffusionAgent(PolicyAgent):
             "max_smoothed_actions": self.max_smoothed_actions,
             "rtc_enabled": self._rtc_enabled,
             "rtc_execution_horizon": self._rtc_execution_horizon,
+            "rtc_trigger_remaining": self._rtc_trigger_remaining,
+            "rtc_max_guidance_weight": self._rtc_max_guidance_weight,
+            "image_preprocess": self._image_preprocess,
+            "prompt": self._prompt,
             "temporal_ensemble_k": self._te_k,
             **self._websocket_client_policy.get_server_metadata(),
         }
@@ -417,7 +465,7 @@ class AsyncDiffusionAgent(PolicyAgent):
             img = flat[k]
             if self._image_preprocess == "center_crop":
                 img = _center_crop_and_resize(img, 224, 224)
-            else:  # "pad"
+            elif self._image_preprocess == "pad":
                 img = self._image_tools.resize_with_pad(img, 224, 224)
             img = self._image_tools.convert_to_uint8(img)
             # Strip the suffix shared across flattened keys ("-images-rgb") so
@@ -427,7 +475,10 @@ class AsyncDiffusionAgent(PolicyAgent):
             images[k] = np.transpose(img, (2, 0, 1))
         self._last_display_images = display_images
 
-        return {"state": state, **images}
+        model_input = {"state": state, **images}
+        if self._prompt is not None:
+            model_input["prompt"] = self._prompt
+        return model_input
 
     # ------------------------------------------------------------------ #
     # Public act() — called by AgentNode.step() at consumer rate
@@ -435,6 +486,8 @@ class AsyncDiffusionAgent(PolicyAgent):
 
     def act(self, obs: Dict[str, Any]) -> Dict[str, Any]:
         # PolicyAgent.act is abstract (raises NotImplementedError); don't call super.
+        if self._paused:
+            return self._act_paused(obs)
         raw = self(obs)
         if raw is None:
             # Obs incomplete (producers still warming up) or the very first
@@ -474,6 +527,22 @@ class AsyncDiffusionAgent(PolicyAgent):
             "_images": dict(self._last_display_images),
         }
 
+    def _act_paused(self, obs: Dict[str, Any]) -> Dict[str, Any]:
+        """Preview only: no "left"/"right" keys, so AgentNode publishes no command."""
+        model_input = self.obs_to_model_input(obs)
+        if model_input is None:
+            return {}
+        with self.obs_lock:
+            self._obs = model_input  # the background thread keeps planning from this
+        if self.inference_mode not in _ASYNC_MODES and (
+            self._preview_t is None or time.monotonic() - self._preview_t >= _PAUSED_REPLAN_GAP_S
+        ):
+            # Asks the server directly, so nothing is left in the broker or the
+            # ensemble and the first tick after resume plans from the live pose.
+            self._preview_chunk = np.asarray(self._websocket_client_policy.infer(model_input)["actions"])
+            self._preview_t = time.monotonic()
+        return {"_chunk": self._snapshot_chunk(), "_images": dict(self._last_display_images)}
+
     def _snapshot_chunk(self) -> Dict[str, Any] | None:
         """Return the still-unconsumed tail of the current action chunk, split by arm.
 
@@ -486,8 +555,13 @@ class AsyncDiffusionAgent(PolicyAgent):
         - temporal_ensemble: slice the latest chunk from its current offset
           forward, so the viz shows the freshest predicted plan.
         - sync: read the broker's internal ``_last_results["actions"]``.
+        - paused, in the last two: the preview plan.
         """
-        if self.inference_mode == "temporal_ensemble":
+        if self._paused and self.inference_mode not in _ASYNC_MODES:
+            if self._preview_chunk is None:
+                return None
+            remaining = self._preview_chunk
+        elif self.inference_mode == "temporal_ensemble":
             with self.action_lock:
                 if self._te_latest_chunk is None:
                     return None
@@ -598,6 +672,10 @@ class AsyncDiffusionAgent(PolicyAgent):
                 time.sleep(0.01)
                 continue
 
+            if self._server_lost and not self._reconnect():
+                self._stop.wait(_INFER_RETRY_S)
+                continue
+
             # SCHEDULED trigger for RTC (paper-correct pattern, matches
             # LeRobot's intended ActionQueue cadence):
             #
@@ -612,13 +690,14 @@ class AsyncDiffusionAgent(PolicyAgent):
             # align with.
             if (
                 self._rtc_enabled
+                and not self._paused
                 and self.last_actions is not None
                 and not self._stop.is_set()
             ):
                 # Always leave a minimum safety margin so a first-inference
                 # JIT-compile stall doesn't drain the chunk past empty.
-                d_est = max(5, round(self._rtc_delay_ema_ticks))
-                while not self._stop.is_set():
+                d_est = max(self._rtc_trigger_remaining, round(self._rtc_delay_estimate()))
+                while not self._stop.is_set() and not self._paused:
                     with self.action_lock:
                         la = self.last_actions
                         buf_len = la.shape[0] if la is not None else 0
@@ -632,10 +711,14 @@ class AsyncDiffusionAgent(PolicyAgent):
             with self.obs_lock:
                 current_obs = dict(self._obs)   # shallow copy so we can add RTC fields
             with self.action_lock:
+                epoch = self._epoch
+                planned_paused = self._paused
                 start_inference_action_counter = self.action_counter
                 # RTC: capture the unexecuted tail of the current chunk as the
                 # prefix we want the server to stay coherent with.
-                if self._rtc_enabled and self.last_actions is not None:
+                # Not while paused: nothing is being executed then, and following
+                # its own unexecuted plan would walk the chunk away from the arm.
+                if self._rtc_enabled and not planned_paused and self.last_actions is not None:
                     unexecuted_tail = self.last_actions[start_inference_action_counter:]
                     # PAD TO FIXED LENGTH (action_horizon) — the server's
                     # sample_actions_rtc is JIT-compiled, and JAX re-JITs on
@@ -666,7 +749,7 @@ class AsyncDiffusionAgent(PolicyAgent):
 
             if rtc_prefix is not None and real_prefix_len > 0:
                 current_obs["action_prefix"] = rtc_prefix
-                current_obs["inference_delay"] = round(self._rtc_delay_ema_ticks)
+                current_obs["inference_delay"] = round(self._rtc_delay_estimate())
                 # Tell the server how many of the T positions actually represent
                 # committed future actions; the rest are padding that should
                 # not be guided toward.
@@ -682,26 +765,40 @@ class AsyncDiffusionAgent(PolicyAgent):
 
             # Snapshot the last action we'll be playing before this inference
             # returns — used to measure the chunk-jump at merge time below.
-            if self._rtc_debug and self.last_actions is not None:
+            self._rtc_last_tail = None
+            if self._rtc_debug:
                 with self.action_lock:
-                    tail_idx = min(self.action_counter + 1, self.last_actions.shape[0] - 1)
-                    self._rtc_last_tail = self.last_actions[tail_idx].copy()
-            else:
-                self._rtc_last_tail = None
+                    if self.last_actions is not None and not planned_paused:
+                        tail_idx = min(self.action_counter + 1, self.last_actions.shape[0] - 1)
+                        self._rtc_last_tail = self.last_actions[tail_idx].copy()
 
             t_infer_start = time.monotonic()
-            inferred_action = np.asarray(self._websocket_client_policy.infer(current_obs)["actions"])
+            try:
+                inferred_action = np.asarray(self._websocket_client_policy.infer(current_obs)["actions"])
+            except Exception as exc:
+                self._on_infer_error(exc)
+                self._stop.wait(_INFER_RETRY_S)
+                continue
             infer_dt_s = time.monotonic() - t_infer_start
 
-            # Update the RTC latency EMA (in consumer ticks) for the *next*
-            # request. This predicts how far ahead the robot will have drifted
-            # by the time that next chunk lands.
             if self._rtc_enabled:
-                delay_ticks = infer_dt_s * self._rtc_consumer_rate_hz
-                a = self._rtc_delay_ema_alpha
-                self._rtc_delay_ema_ticks = (1.0 - a) * self._rtc_delay_ema_ticks + a * delay_ticks
+                self._record_delay(infer_dt_s, with_prefix="action_prefix" in current_obs)
+
+            if planned_paused:
+                with self.action_lock:
+                    if epoch == self._epoch:
+                        # Nothing of the previous plan was executed: no time to
+                        # align, nothing to blend with.
+                        self.last_actions = inferred_action
+                        self.action_counter = 0
+                idle_until = time.monotonic() + _PAUSED_REPLAN_GAP_S
+                while self._paused and not self._stop.is_set() and time.monotonic() < idle_until:
+                    time.sleep(0.005)
+                continue
 
             with self.action_lock:
+                if epoch != self._epoch:
+                    continue
                 complete_inference_action_counter = self.action_counter
                 consumed_during_inference = max(0, complete_inference_action_counter - start_inference_action_counter)
 
@@ -768,7 +865,7 @@ class AsyncDiffusionAgent(PolicyAgent):
                         f"arm_norm={arm_norm:.4f}  consumed_during_inference={consumed_during_inference}  "
                         f"infer_dt={infer_dt_s*1e3:.0f}ms  "
                         f"server_chunk_len={server_chunk_len}  new_len={new_action.shape[0]}  "
-                        f"delay_ema_ticks={self._rtc_delay_ema_ticks:.1f}"
+                        f"delay_est_ticks={self._rtc_delay_estimate():.1f}"
                     )
 
             # Rate cap. async_rtc paces itself via the scheduled trigger at
@@ -778,6 +875,58 @@ class AsyncDiffusionAgent(PolicyAgent):
             if self.inference_interval_rate is not None and not self._rtc_enabled:
                 self.inference_interval_rate.sleep()
             # else: flat-out, loop back immediately.
+
+    def _rtc_delay_estimate(self) -> float:
+        """Expected latency of the next RTC request, in consumer ticks."""
+        return self._plain_delay_ticks if self._rtc_delay_ema_ticks is None else self._rtc_delay_ema_ticks
+
+    def _record_delay(self, infer_dt_s: float, with_prefix: bool) -> None:
+        """Update the latency estimate (in consumer ticks) for the *next* request.
+
+        This predicts how far ahead the robot will have drifted by the time that
+        next chunk lands. Capped at one chunk: a longer delay cannot be compensated
+        anyway, and one JIT-compiling first call (~10 s) would distort the average
+        for many requests.
+        """
+        ticks = min(infer_dt_s * self._rtc_consumer_rate_hz, float(self.action_horizon))
+        if not with_prefix:
+            self._plain_delay_ticks = ticks
+        elif self._rtc_delay_ema_ticks is None:
+            self._rtc_delay_ema_ticks = ticks
+        else:
+            a = self._rtc_delay_ema_alpha
+            self._rtc_delay_ema_ticks = (1.0 - a) * self._rtc_delay_ema_ticks + a * ticks
+
+    def _on_infer_error(self, exc: Exception) -> None:
+        """Log a failed inference. The consumer holds the last action of the buffer meanwhile."""
+        from websockets.exceptions import ConnectionClosed  # noqa: PLC0415
+
+        if isinstance(exc, (ConnectionClosed, OSError)):
+            self._server_lost = True
+            print(
+                f"[AsyncDiffusionAgent] lost the policy server ({exc!r}); the arms hold their pose. Restart the "
+                "server and pause the session ([space]); it reconnects only while paused.",
+                flush=True,
+            )
+        else:
+            print(f"[AsyncDiffusionAgent] inference failed, retrying in {_INFER_RETRY_S:.0f} s: {exc}", flush=True)
+
+    def _reconnect(self) -> bool:
+        """Reconnect to a restarted server, but only while paused.
+
+        Otherwise the arms would start moving by themselves the moment the server
+        is back, with somebody possibly next to them.
+        """
+        if not self._paused:
+            return False
+        try:
+            self._websocket_client_policy = self._connect()
+        except Exception as exc:
+            print(f"[AsyncDiffusionAgent] policy server not reachable yet: {exc!r}", flush=True)
+            return False
+        self._server_lost = False
+        print("[AsyncDiffusionAgent] reconnected to the policy server", flush=True)
+        return True
 
     def select_action(self) -> np.ndarray:
         # Wait for the first inference to land.
@@ -816,15 +965,45 @@ class AsyncDiffusionAgent(PolicyAgent):
         if self.action_thread is not None and self.action_thread.is_alive():
             self.action_thread.join(timeout=1.0)
 
-    def reset(self) -> None:
-        # Drop buffered actions so the next chunk is freshly produced. Retain the
-        # background thread — it will infer again as soon as a new obs lands.
+    def set_paused(self, paused: bool) -> None:
+        """Follow the session's pause state (called by AgentNode on every step).
+
+        On pause, drop the plan the robot has stopped executing. While paused the
+        plan is renewed from the live observation, so the one waiting at resume
+        starts at the robot's actual pose.
+        """
         with self.action_lock:
-            self.last_actions = None
-            self.action_counter = 0
-            self._te_chunks.clear()
-            self._te_tick = 0
-            self._te_latest_chunk = None
-            self._te_latest_emit_tick = 0
+            if paused == self._paused:
+                return
+            self._paused = paused
+            if paused:
+                self._epoch += 1
+                self._clear_plan()
+            elif self.last_actions is not None:
+                # A plan is waiting and execution starts with it. Drop a paused
+                # inference still in flight: it knows nothing of that plan, and
+                # switching to it would be the jump that RTC is there to avoid.
+                self._epoch += 1
+        if paused and self._broker is not None:
+            self._broker.reset()
+
+    def _clear_plan(self) -> None:
+        """Forget every buffered prediction. Call with action_lock held."""
+        self.last_actions = None
+        self.action_counter = 0
+        self._te_chunks.clear()
+        self._te_tick = 0
+        self._te_latest_chunk = None
+        self._te_latest_emit_tick = 0
+        self._preview_chunk = None
+        self._preview_t = None
+
+    def reset(self) -> None:
+        # Drop buffered actions so the next chunk is freshly produced, including one
+        # that is being inferred right now. Retain the background thread — it will
+        # infer again as soon as a new obs lands.
+        with self.action_lock:
+            self._epoch += 1
+            self._clear_plan()
         if self._broker is not None:
             self._broker.reset()

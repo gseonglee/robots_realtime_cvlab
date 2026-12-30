@@ -149,6 +149,11 @@ class AgentNode(Node):
             if data is not None:
                 obs[obs_key] = data
 
+        # Polled rather than forwarded from pause()/resume(): the session can
+        # pause before setup() has built the agent.
+        if hasattr(self._agent, "set_paused"):
+            self._agent.set_paused(self._paused)
+
         _t_act = time.perf_counter()
         action = self._agent.act(obs)
         self._perf.record("act_ms", (time.perf_counter() - _t_act) * 1e3)
