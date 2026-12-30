@@ -1,0 +1,67 @@
+# CVLAB rig: teleop that also writes a LeRobot v3.0 dataset while recording.
+#
+# Do not run this file directly: it has no task sentence, so the recorder stops
+# at startup. Run a task file instead (see tasks/template.yaml):
+#   uv run rr-session configs/yam/tasks/<task>.yaml
+#
+# Everything not listed here (arms, camera serials, poses, rates) comes from
+# yam_bimanual_yam_leader_cvlab.yaml. `nodes` entries merge by `name`.
+extends: yam_bimanual_yam_leader_cvlab.yaml
+
+nodes:
+  # The leaders now drive themselves to zero at startup and on [h], then go
+  # limp again (at startup) or hold until [space] (after [h]). Keep your hands
+  # off the handles during those 2 s.
+  - name: yam_leader_left
+    agent_kwargs:
+      startup_joint_pos: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      startup_duration_s: 2.0
+  - name: yam_leader_right
+    agent_kwargs:
+      startup_joint_pos: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      startup_duration_s: 2.0
+
+  # Dataset frames: 854x480, full 16:9 view. The raw MP4s stay at 1280x720.
+  - name: camera_top
+    publish_resize: [480, 854]
+    publish_resize_mode: crop_to_aspect
+  - name: camera_left
+    publish_resize: [480, 854]
+    publish_resize_mode: crop_to_aspect
+  - name: camera_right
+    publish_resize: [480, 854]
+    publish_resize_mode: crop_to_aspect
+
+  # One dataset frame per new top-camera frame. repo_id / root / task are per
+  # task and belong in tasks/*.yaml.
+  - type: LeRobotRecorderNode
+    name: lerobot_recorder
+    fps: 30
+    robot_type: yam_bimanual
+    primary_camera: camera_top/rgb
+    # Dataset camera names, the same as in the lab's existing YAM datasets.
+    cameras:
+      top: camera_top/rgb
+      wrist_left: camera_left/rgb
+      wrist_right: camera_right/rgb
+    # 14 values: left 6 joints + gripper, right 6 joints + gripper.
+    state_topics:
+      - topic: yam_left/joint_state
+        keys: [joint_pos, gripper_pos]
+      - topic: yam_right/joint_state
+        keys: [joint_pos, gripper_pos]
+    action_topics:
+      - topic: yam_leader_left/joint_pos
+        keys: [joint_pos]
+      - topic: yam_leader_right/joint_pos
+        keys: [joint_pos]
+    # Frames that may wait for the writer (60 s) before they are dropped and
+    # reported in lerobot_recorder_summary.json.
+    max_queue: 1800
+    # Encode while recording. Needs lerobot >= 0.4.4; older versions fall back
+    # to staging PNGs, which this rig's hard disk cannot keep up with.
+    streaming_encoding: true
+    vcodec: h264
+    crf: 18
+    gop: 15
+    pix_fmt: yuv420p

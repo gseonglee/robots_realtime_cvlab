@@ -54,6 +54,7 @@ _NODE_REGISTRY: dict[str, str] = {
     "MujocoSimNode":    "robots_realtime.runtime.sim.mujoco_sim_node:MujocoSimNode",
     "ViserTeleopNode":  "robots_realtime.runtime.viser_teleop_node:ViserTeleopNode",
     "ViserMonitorNode": "robots_realtime.runtime.viser_monitor_node:ViserMonitorNode",
+    "LeRobotRecorderNode": "robots_realtime.runtime.lerobot_recorder_node:LeRobotRecorderNode",
 }
 
 
@@ -80,9 +81,10 @@ def _make_writer_for_node(node_cls, node_params: dict):
     from robots_realtime.runtime.recording import McapWriter, AsyncMp4Writer, NullWriter
     from robots_realtime.runtime.node import NodeRole
 
-    # MujocoSimNode manages its own writers — give it NullWriter
+    # Nodes that own their output (MujocoSimNode's multi-file writers,
+    # LeRobotRecorderNode's LeRobotDataset) get a no-op writer.
     type_name = node_params.get("type", "")
-    if type_name == "MujocoSimNode":
+    if type_name == "MujocoSimNode" or getattr(node_cls, "manages_own_writer", False):
         return NullWriter()
 
     # Check role

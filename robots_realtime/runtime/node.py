@@ -156,6 +156,16 @@ class Node(ABC):
             return self._writer.close()
         return ""
 
+    def discard_recording(self) -> str:
+        """Stop recording and throw the episode away.
+
+        Default is a plain stop: the session deletes the episode directory, so
+        anything a Writer put there goes with it. Nodes that write *outside*
+        that directory — LeRobotRecorderNode appends to a dataset elsewhere —
+        must override this, or a discarded episode survives in their output.
+        """
+        return self.stop_recording()
+
     # ------------------------------------------------------------------
     # Pause / resume — session-level gate driven by the TUI (space key)
     # ------------------------------------------------------------------
@@ -408,6 +418,7 @@ def _host_worker(
         STOP                — call node.stop(), break out of control loop
         START_RECORDING:<d> — call node.start_recording(d)
         STOP_RECORDING      — call node.stop_recording()
+        DISCARD_RECORDING   — call node.discard_recording()
         PAUSE / RESUME      — call node.pause() / node.resume()
         HOME                — ack, then run node.home() on a background thread
     """
@@ -469,6 +480,12 @@ def _host_worker(
                     node.stop_recording()
                 except Exception:
                     logging.exception(f"[{node.name}] stop_recording failed")
+                ctrl.send(_CTRL_OK)
+            elif msg == b"DISCARD_RECORDING":
+                try:
+                    node.discard_recording()
+                except Exception:
+                    logging.exception(f"[{node.name}] discard_recording failed")
                 ctrl.send(_CTRL_OK)
             elif msg == b"PAUSE":
                 try:
@@ -586,6 +603,11 @@ class ProcessHost:
         self._request(b"STOP_RECORDING")
         return ""
 
+    def discard_recording(self) -> str:
+        """Tell the node subprocess to stop and throw the episode away."""
+        self._request(b"DISCARD_RECORDING")
+        return ""
+
     def pause(self) -> None:
         """Tell the node subprocess to enter its paused state."""
         self._request(b"PAUSE")
@@ -615,6 +637,11 @@ class ProcessHost:
             return float(self._node.home_duration_estimate())
         except Exception:
             return 0.0
+
+    @property
+    def manages_own_writer(self) -> bool:
+        """True for nodes that write their own output (LeRobotRecorderNode)."""
+        return bool(getattr(self._node, "manages_own_writer", False))
 
     @property
     def stop_timeout(self) -> float:

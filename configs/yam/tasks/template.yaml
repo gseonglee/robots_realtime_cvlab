@@ -1,0 +1,18 @@
+# Copy this file to <task>.yaml, fill in the four values, then:
+#   uv run rr-session configs/yam/tasks/<task>.yaml
+#
+# Keys: [r] start / stop and save, [d] discard, [h] arms back to zero and
+# paused (not while recording), [space] resume, [q] quit.
+#
+# Running it again with the same `root` appends to the dataset, so give every
+# task its own `root` and never reword `task` once you have started collecting.
+extends: ../yam_bimanual_yam_leader_lerobot_cvlab.yaml
+
+session:
+  save_root: /mnt/hdd1/<user>/rr_recordings/TASK_NAME     # raw MCAP / MP4
+
+nodes:
+  - name: lerobot_recorder
+    repo_id: ""     # e.g. <user>/TASK_NAME (a label only, nothing is uploaded)
+    root: /mnt/hdd1/<user>/lerobot_datasets/TASK_NAME     # the LeRobot dataset
+    task: ""        # the instruction, e.g. "put the fruits in the matched color bowl"

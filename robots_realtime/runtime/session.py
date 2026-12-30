@@ -298,12 +298,23 @@ class Session:
             self._episode_dir = None
             self._episode_start_time = None
 
-        # Delegate stop_recording to all hosts
-        for host in self._hosts:
+        # Delegate to all hosts. A discard is its own command, not a stop plus
+        # a directory delete: nodes that write outside the episode directory
+        # (LeRobotRecorderNode appends to a dataset elsewhere) would otherwise
+        # keep the episode the operator just threw away.
+        #
+        # Those nodes go first: closing the camera MP4s takes about a second,
+        # and a recorder stopped after them keeps sampling, so every dataset
+        # episode would end with a second of motion from after the key press.
+        for host in sorted(self._hosts, key=lambda h: not h.manages_own_writer):
             try:
-                host.stop_recording()
+                if save:
+                    host.stop_recording()
+                else:
+                    host.discard_recording()
             except Exception:
-                logger.exception(f"[{host.node_name}] stop_recording failed")
+                verb = "stop_recording" if save else "discard_recording"
+                logger.exception(f"[{host.node_name}] {verb} failed")
 
         if not save and episode_dir is not None:
             import shutil
