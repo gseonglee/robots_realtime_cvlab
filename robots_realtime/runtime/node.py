@@ -420,7 +420,7 @@ def _host_worker(
         STOP_RECORDING      — call node.stop_recording()
         DISCARD_RECORDING   — call node.discard_recording()
         PAUSE / RESUME      — call node.pause() / node.resume()
-        HOME                — ack, then run node.home() on a background thread
+        HOME                — launch node.home() on a background thread and ack
     """
     # Detach from the parent's terminal: redirect stdin so that
     # libraries using input() / readline don't get the TUI's setcbreak stdin.
@@ -467,6 +467,7 @@ def _host_worker(
                 ctrl.send(_CTRL_OK)
                 node.stop()
                 stop_event.set()
+                start_event.set()  # STOP may precede START if initial pause fails
                 break
             elif msg.startswith(b"START_RECORDING:"):
                 save_dir = msg[len(b"START_RECORDING:"):].decode()
@@ -492,19 +493,28 @@ def _host_worker(
                     node.pause()
                 except Exception:
                     logging.exception(f"[{node.name}] pause failed")
-                ctrl.send(_CTRL_OK)
+                    ctrl.send(b"ERROR")
+                else:
+                    ctrl.send(_CTRL_OK)
+            elif msg == b"CHECK_HOME":
+                busy = node._home_thread is not None and node._home_thread.is_alive()
+                ctrl.send(b"BUSY" if busy else _CTRL_OK)
             elif msg == b"RESUME":
                 try:
                     node.resume()
                 except Exception:
                     logging.exception(f"[{node.name}] resume failed")
-                ctrl.send(_CTRL_OK)
+                    ctrl.send(b"ERROR")
+                else:
+                    ctrl.send(_CTRL_OK)
             elif msg == b"HOME":
-                # Ack before moving: the motion outlives the requester's timeout,
-                # and acking first lets every node home concurrently instead of
-                # one arm at a time.
-                ctrl.send(_CTRL_OK)
+                # Register the thread before acknowledging so CHECK_HOME
+                # cannot miss a move that has already been accepted.
+                if not node.is_paused:
+                    ctrl.send(b"ERROR")
+                    continue
                 node.start_home()
+                ctrl.send(_CTRL_OK)
             else:
                 # Unknown command — send OK to unblock the requester
                 ctrl.send(_CTRL_OK)
@@ -582,7 +592,9 @@ class ProcessHost:
             self._ctrl.setsockopt(zmq.RCVTIMEO, timeout_ms)
             self._ctrl.send(msg)
             try:
-                self._ctrl.recv()
+                reply = self._ctrl.recv()
+                if reply != _CTRL_OK:
+                    raise RuntimeError(f"[{self.node_name}] {msg!r} rejected: {reply!r}")
             except zmq.ZMQError as e:
                 logger.error(f"[{self._node.name}] control request {msg!r} timed out: {e}")
                 # A REQ socket that times out mid-reply is left desynced (it still
@@ -615,6 +627,9 @@ class ProcessHost:
     def resume(self) -> None:
         """Tell the node subprocess to exit its paused state."""
         self._request(b"RESUME")
+
+    def check_home_finished(self) -> None:
+        self._request(b"CHECK_HOME")
 
     def home(self) -> None:
         """Tell the node subprocess to move to its home pose.

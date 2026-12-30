@@ -123,6 +123,7 @@ class Session:
         self._record_on_unpause = bool(record_on_unpause)
         self._episode_timeout = episode_timeout
         self._episode_timeout_timer: threading.Timer | None = None
+        self._motion_lock = threading.RLock()
         self._is_paused: bool = False
         # monotonic deadline until which a home() motion is assumed in flight.
         # Time-based rather than a completion signal from the nodes, so a
@@ -186,15 +187,9 @@ class Session:
         # already bound once host.start() returns, so the PAUSE arrives before
         # the node's step loop begins — RobotNode.step()'s first tick will see
         # self._paused=True and skip command_joint_pos.
-        if self._start_paused:
-            self._is_paused = True
-            for host in self._hosts:
-                try:
-                    host.pause()
-                except Exception:
-                    pass
-
         try:
+            if self._start_paused and not self.pause():
+                raise RuntimeError("Initial pause failed, refusing to start")
             for host in self._hosts:
                 host.send_start()
         except Exception:
@@ -352,25 +347,43 @@ class Session:
     def is_paused(self) -> bool:
         return getattr(self, "_is_paused", False)
 
-    def pause(self) -> None:
-        if getattr(self, "_is_paused", False):
-            return
-        self._is_paused = True
+    def pause(self) -> bool:
+        with self._motion_lock:
+            return self._pause_all()
+
+    def _pause_all(self) -> bool:
+        if self._is_paused:
+            return True
+        confirmed = True
         for host in self._hosts:
             try:
                 host.pause()
             except Exception:
+                confirmed = False
                 logger.exception(f"[{host.node_name}] pause failed")
+        self._is_paused = confirmed
+        if not confirmed:
+            self._refuse("Pause failed on one or more nodes. Check the arms and retry pause.")
+        return confirmed
 
     def resume(self) -> None:
-        if not getattr(self, "_is_paused", False):
-            return
-        self._is_paused = False
-        for host in self._hosts:
+        with self._motion_lock:
+            if not self._is_paused:
+                return
             try:
-                host.resume()
+                for host in self._hosts:
+                    host.check_home_finished()
             except Exception:
-                logger.exception(f"[{host.node_name}] resume failed")
+                self._refuse("Cannot confirm homing has finished. Retry resume.")
+                return
+            self._is_paused = False
+            try:
+                for host in self._hosts:
+                    host.resume()
+            except Exception:
+                logger.exception("Resume failed, pausing all nodes")
+                self._pause_all()
+                return
         # Optional: prime recording when the operator unpauses. Lets a policy
         # eval config capture every rollout from the instant of handoff.
         if self._record_on_unpause and not self._is_recording:
@@ -407,6 +420,10 @@ class Session:
         the demonstration. The operator ends the episode first, because only
         they know whether it is worth keeping.
         """
+        with self._motion_lock:
+            self._home_locked()
+
+    def _home_locked(self) -> None:
         if self.is_homing:
             return
         if self._is_recording:
@@ -414,10 +431,9 @@ class Session:
             return
         # Claim the window before doing anything, so a second call can't slip in.
         self._home_until = time.monotonic() + self._home_window()
-        self.pause()
-        # Let any step() iteration already past the _paused check finish its
-        # command_joint_pos before the interpolation starts.
-        time.sleep(0.05)
+        if not self.pause():
+            self._home_until = 0.0
+            return
         for host in self._hosts:
             try:
                 host.home()

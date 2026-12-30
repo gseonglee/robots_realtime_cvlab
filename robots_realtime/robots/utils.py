@@ -91,6 +91,7 @@ def interpolate_joints(
     target: Any,
     duration_s: float,
     should_stop: Optional[Callable[[], bool]] = None,
+    max_joint_speed: np.ndarray | None = None,
 ) -> bool:
     """Drive ``robot`` in a straight joint-space line from where it is to ``target``.
 
@@ -104,6 +105,18 @@ def interpolate_joints(
     start = np.array(robot.get_joint_pos(), dtype=np.float64)
     if start.shape != target.shape:
         raise ValueError(f"target has shape {target.shape}, the robot reports {start.shape}")
+    if start.ndim != 1 or not np.isfinite(start).all() or not np.isfinite(target).all():
+        raise ValueError("Joint poses must be finite vectors")
+    if not np.isfinite(duration_s) or duration_s < 0:
+        raise ValueError("Invalid move duration")
+    if max_joint_speed is not None:
+        speed = np.broadcast_to(max_joint_speed, start.shape)
+        if not np.isfinite(speed).all() or np.any(speed < 0):
+            raise ValueError("Invalid joint speed")
+        # A locked axis stays at its initial position throughout this move.
+        target = np.where(speed == 0, start, target)
+        required = np.abs(target - start) / np.where(speed == 0, 1, speed)
+        duration_s = max(duration_s, float(required.max()))
     steps = max(50, int(duration_s * 25))
     for i in range(steps + 1):
         if should_stop is not None and should_stop():

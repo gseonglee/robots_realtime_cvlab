@@ -62,6 +62,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Deque, Dict, Literal, Tuple
 
 import numpy as np
@@ -242,6 +243,7 @@ class AsyncDiffusionAgent(PolicyAgent):
         # Language instruction, sent as ``prompt`` with every request. ``None``
         # omits it (the server then uses its own default, if it has one).
         prompt: str | None = None,
+        inference_timeout_s: float | None = None,
     ) -> None:
         # Validate config first — user-error (bad mode) should surface before
         # env-error (missing openpi_client).
@@ -294,8 +296,16 @@ class AsyncDiffusionAgent(PolicyAgent):
         # ground-truth inference rate regardless of which path is active.
         self._infer_timer = _InferTimingReporter(name=f"{type(self).__name__}")
 
+        if inference_timeout_s is not None and (not np.isfinite(inference_timeout_s) or inference_timeout_s <= 0):
+            raise ValueError("inference_timeout_s must be finite and positive")
+
         def _connect():
             client = _websocket_client_policy.WebsocketClientPolicy(host=ip, port=port)
+
+            # OpenPI exposes no response deadline. Bound recv on this connection
+            # only. A timed-out socket must be discarded before the next request.
+            if inference_timeout_s is not None:
+                client._ws.recv = partial(client._ws.recv, timeout=inference_timeout_s)
 
             def _infer_instrumented(obs, _raw=client.infer, _rep=self._infer_timer):
                 response = _raw(obs)
@@ -775,6 +785,10 @@ class AsyncDiffusionAgent(PolicyAgent):
             t_infer_start = time.monotonic()
             try:
                 inferred_action = np.asarray(self._websocket_client_policy.infer(current_obs)["actions"])
+                width = 28 if self.use_joint_state_as_action else 14
+                if (inferred_action.ndim != 2 or not len(inferred_action)
+                        or inferred_action.shape[1] != width or not np.isfinite(inferred_action).all()):
+                    raise ValueError("Invalid action chunk")
             except Exception as exc:
                 self._on_infer_error(exc)
                 self._stop.wait(_INFER_RETRY_S)
@@ -898,18 +912,17 @@ class AsyncDiffusionAgent(PolicyAgent):
             self._rtc_delay_ema_ticks = (1.0 - a) * self._rtc_delay_ema_ticks + a * ticks
 
     def _on_infer_error(self, exc: Exception) -> None:
-        """Log a failed inference. The consumer holds the last action of the buffer meanwhile."""
-        from websockets.exceptions import ConnectionClosed  # noqa: PLC0415
-
-        if isinstance(exc, (ConnectionClosed, OSError)):
+        """Invalidate the entire plan before waiting for operator intervention."""
+        with self.action_lock:
             self._server_lost = True
-            print(
-                f"[AsyncDiffusionAgent] lost the policy server ({exc!r}); the arms hold their pose. Restart the "
-                "server and pause the session ([space]); it reconnects only while paused.",
-                flush=True,
-            )
-        else:
-            print(f"[AsyncDiffusionAgent] inference failed, retrying in {_INFER_RETRY_S:.0f} s: {exc}", flush=True)
+            self._epoch += 1
+            self._clear_plan()
+        print(
+            f"[AsyncDiffusionAgent] inference failed ({exc!r}). Commands suspended. "
+            "Pause the session to reconnect, then resume.",
+            flush=True,
+        )
+        self._websocket_client_policy._ws.close()
 
     def _reconnect(self) -> bool:
         """Reconnect to a restarted server, but only while paused.
@@ -920,21 +933,24 @@ class AsyncDiffusionAgent(PolicyAgent):
         if not self._paused:
             return False
         try:
-            self._websocket_client_policy = self._connect()
+            client = self._connect()
         except Exception as exc:
             print(f"[AsyncDiffusionAgent] policy server not reachable yet: {exc!r}", flush=True)
             return False
-        self._server_lost = False
-        print("[AsyncDiffusionAgent] reconnected to the policy server", flush=True)
-        return True
-
-    def select_action(self) -> np.ndarray:
-        # Wait for the first inference to land.
-        while self.last_actions is None and not self._stop.is_set():
-            time.sleep(0.01)
-        if self._stop.is_set():
-            raise RuntimeError("AsyncDiffusionAgent was closed before the first action became available")
         with self.action_lock:
+            if self._paused:
+                self._websocket_client_policy = client
+                self._server_lost = False
+                print("[AsyncDiffusionAgent] reconnected to the policy server", flush=True)
+                return True
+        # Resume raced the handshake. Never block the consumer on socket close.
+        client._ws.close()
+        return False
+
+    def select_action(self) -> np.ndarray | None:
+        with self.action_lock:
+            if self._server_lost or self.last_actions is None or self._stop.is_set():
+                return None
             # Cap by the CURRENT buffer length, not action_horizon — a slow
             # inference (e.g. first-RTC-call JIT compile, 10s) plus the
             # time-align skip can leave self.last_actions much shorter than

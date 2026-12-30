@@ -45,6 +45,7 @@ nodes:
       # overlap; without guidance consecutive chunks disagree by up to 0.4 rad.
       # Plain `async` also runs (~0.3 s per inference) but only blends that jump.
       inference_mode: async_rtc
+      inference_timeout_s: 1.0  # one action horizon at 30 Hz
       rtc_trigger_remaining: 20            # same as run_policy.sh --inference.queue_threshold
       rtc_max_guidance_weight: 10.0        # LeRobot's default
       # MolmoAct2 was trained on the full 16:9 view and resizes it itself.
@@ -69,6 +70,7 @@ nodes:
     ramp_duration_s: 1.5
     # Speed cap: 6 joints in rad/s, gripper in strokes/s. The policy asks for up
     # to ~5.7 rad/s. Keep it low until you trust the checkpoint, then raise it.
+    command_timeout_s: 0.15  # stop tracking after 150 ms without a fresh command
     max_joint_speed: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0]
     # Start pose = the home pose of yam_bimanual_yam_leader_cvlab.yaml, so data
     # collected with that config starts where the policy starts. Change it if
@@ -85,6 +87,7 @@ nodes:
     cmd_topic: molmoact2_policy/right_pos
     poll_freq: 200
     ramp_duration_s: 1.5
+    command_timeout_s: 0.15  # stop tracking after 150 ms without a fresh command
     max_joint_speed: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0]
     startup_joint_pos: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.98]
     startup_duration_s: 2.0

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -97,6 +98,8 @@ class RobotNode(Node):
         name:      Node name on the bus.
         cmd_topic: Full topic to subscribe to for joint position commands.
                    If None the node runs in read-only mode.
+        command_timeout_s: Maximum age in seconds of a published command.
+                   None disables the watchdog. Publisher and robot must share a clock.
         home_joint_pos: Pose the TUI's [h] key drives to. Falls back to
                    startup_joint_pos; homing is skipped when both are None.
         writer:    Optional Writer injected at construction for recording.
@@ -127,6 +130,7 @@ class RobotNode(Node):
         ramp_duration_s: float = 1.5,
         resume_gap_s: float = 0.2,
         max_joint_speed: float | list[float] | None = None,
+        command_timeout_s: float | None = None,
         debug_trace: bool | str | None = None,
         writer=None,
         **kwargs,
@@ -139,6 +143,11 @@ class RobotNode(Node):
         super().__init__(name=name, writer=writer, **kwargs)
         self._robot = robot
         self._cmd_topic = cmd_topic
+        if command_timeout_s is not None and (not np.isfinite(command_timeout_s) or command_timeout_s <= 0):
+            raise ValueError("command_timeout_s must be finite and positive")
+        self._command_timeout_s = command_timeout_s
+        self._command_shape = None
+        self._command_fault = False
         self._robot_config = robot_config  # stored for reference; instantiation is caller's job
         self._startup_joint_pos = startup_joint_pos
         self._startup_duration_s = startup_duration_s
@@ -167,6 +176,9 @@ class RobotNode(Node):
         # per second (arm joints in rad/s, gripper in strokes/s). None = no cap,
         # 0 = that element never moves.
         self._max_joint_speed = _parse_max_joint_speed(max_joint_speed)
+        if self._max_joint_speed is not None and shutdown_joint_pos is not None:
+            # Allow a speed-limited park to outlast the default 3 s process timeout.
+            self.stop_timeout = max(30.0, shutdown_duration_s + 2.0)
         if startup_joint_pos is not None:
             self._check_speed_length(len(startup_joint_pos), "startup_joint_pos")
         self._limited_cmd: np.ndarray | None = None  # None = start from the actual pose
@@ -264,6 +276,7 @@ class RobotNode(Node):
         print(f"[{self.name}] command trace written: {self._trace_path}")
 
     def setup(self) -> None:
+        self._motion_lock = threading.Lock()
         if self._robot is None:
             if self._robot_config is None:
                 raise RuntimeError(
@@ -272,21 +285,41 @@ class RobotNode(Node):
                 )
             self._robot = _instantiate_from_target_yaml(self._robot_config)
 
+        if self._cmd_topic and hasattr(self._robot, "get_joint_pos"):
+            self._command_shape = np.shape(self._robot.get_joint_pos())
         if self._max_joint_speed is not None:
-            if hasattr(self._robot, "get_joint_pos"):
-                self._check_speed_length(np.size(self._robot.get_joint_pos()), "the robot's joint vector")
+            if self._command_shape:
+                self._check_speed_length(self._command_shape[0], "the robot's joint vector")
             info = self._robot.get_robot_info() if hasattr(self._robot, "get_robot_info") else {}
             if info.get("joint_limits") is not None:
                 self._joint_limits = np.asarray(info["joint_limits"], dtype=np.float64)
 
         if self._startup_joint_pos is not None:
             print(f"[{self.name}] Moving to startup pose over {self._startup_duration_s:.1f}s")
-            interpolate_joints(self._robot, self._startup_joint_pos, self._startup_duration_s)
+            interpolate_joints(self._robot, self._startup_joint_pos, self._startup_duration_s,
+                               max_joint_speed=self._max_joint_speed)
             print(f"[{self.name}] Startup pose reached")
 
         self._trace_open()
 
+    def pause(self) -> None:
+        super().pause()
+        # PAUSE can arrive before setup. Once running, drain any step that
+        # passed the gate before acknowledging the request.
+        if hasattr(self, "_motion_lock"):
+            with self._motion_lock:
+                self._reset_motion()
+
+    def _reset_motion(self) -> None:
+        self._ramping = False
+        self._last_msg_ts = 0.0
+        self._limited_cmd = None
+
     def step(self) -> None:
+        with self._motion_lock:
+            self._step_locked()
+
+    def _step_locked(self) -> None:
         ts = time.time()
         now = time.monotonic()
 
@@ -306,9 +339,7 @@ class RobotNode(Node):
             # gets a ramp seeded from the arm's actual position. Without it the
             # first command after the gate would pass straight through and the
             # arm would snap to the leader's pose.
-            self._ramping = False
-            self._last_msg_ts = 0.0
-            self._limited_cmd = None
+            self._reset_motion()
             # A policy stops publishing while paused, so its last command stays in
             # the subscriber. Executing it on resume would send the arm back to
             # where it was before the pause (or before homing).
@@ -323,19 +354,36 @@ class RobotNode(Node):
         is_new = False
 
         if self._cmd_topic:
-            cmd = self.get_latest(self._cmd_topic)
-            cmd_ts = self.get_timestamp(self._cmd_topic) if cmd is not None else None
+            # Read both fields under the same subscriber lock. A new timestamp
+            # must never make an older target appear fresh.
+            envelope = self._subscriber.get_latest(self._cmd_topic)
+            cmd = envelope["data"] if envelope is not None else None
+            cmd_ts = envelope["ts"] if envelope is not None else None
             if cmd_ts is not None and cmd_ts == self._gated_cmd_ts:
                 cmd = cmd_ts = None
             if cmd is not None:
+                try:
+                    target = np.array(cmd["joint_pos"], dtype=np.float64)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    target = None
+                timeout = self._command_timeout_s
+                stale = timeout is not None and (cmd_ts is None or not 0 <= time.time() - cmd_ts <= timeout)
+                if (stale or target is None or target.ndim != 1 or not target.size
+                        or (self._command_shape is not None and target.shape != self._command_shape)
+                        or not np.isfinite(target).all()):
+                    if not self._command_fault:
+                        print(f"[{self.name}] stale or invalid command, holding position", flush=True)
+                    self._command_fault = True
+                    self._reset_motion()
+                    self.publish("joint_state", self._robot.get_observations(), ts=ts)
+                    return
+                self._command_fault = False
                 # End-to-end latency from the agent's publish timestamp to this
                 # poll consuming the command. Captures CAN freshness + publish +
                 # serialization + transport + however long this cmd sat in the
                 # subscriber's latest-buffer waiting for the next 200 Hz tick.
                 if cmd_ts is not None:
                     self._perf.record("cmd_age_ms", (ts - cmd_ts) * 1e3)
-                # Use np.array() to ensure a writable copy (np.asarray may return read-only view)
-                target = np.array(cmd["joint_pos"], dtype=np.float64)
                 is_new = cmd_ts is not None and cmd_ts != self._last_msg_ts
 
                 # Trigger a handoff ramp on first message ever or after a cmd-stream gap.
@@ -344,6 +392,10 @@ class RobotNode(Node):
                 # MotorChainRobot and would cause a shape mismatch.
                 if is_new and (self._last_msg_ts == 0.0 or (cmd_ts - self._last_msg_ts) > self._resume_gap_s):
                     seed = self._actual_joint_pos(target.shape)
+                    if seed is None and hasattr(self._robot, "get_joint_pos"):
+                        self._reset_motion()
+                        self.publish("joint_state", self._robot.get_observations(), ts=ts)
+                        return
                     self._ramp_seed = seed if seed is not None else target.copy()
                     self._ramp_start_time = now
                     self._ramping = self._ramp_duration_s > 0.0
@@ -404,9 +456,9 @@ class RobotNode(Node):
         """The robot's pose in command space, or None if it cannot be read in that shape."""
         try:
             pos = np.array(self._robot.get_joint_pos(), dtype=np.float64)
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
             return None
-        return pos if pos.shape == shape else None
+        return pos if pos.shape == shape and np.isfinite(pos).all() else None
 
     def _limit_speed(self, target: np.ndarray, now: float) -> np.ndarray | None:
         """Move from the previous command toward ``target`` at no more than max_joint_speed.
@@ -414,6 +466,9 @@ class RobotNode(Node):
         Returns None, i.e. send nothing and let the arm hold, while the starting pose is
         unknown: without it the first command would be an uncapped jump.
         """
+        if not np.isfinite(target).all():
+            self._reset_motion()
+            return None
         if self._joint_limits is not None:
             # The driver clips to the same limits, but only after this. Integrating past
             # them would keep the arm at the limit for a while after the target is back.
@@ -431,7 +486,11 @@ class RobotNode(Node):
                 return None
             dt = 0.0
         step = self._max_joint_speed * dt
-        self._limited_cmd = self._limited_cmd + np.clip(target - self._limited_cmd, -step, step)
+        limited = self._limited_cmd + np.clip(target - self._limited_cmd, -step, step)
+        if not np.isfinite(limited).all():
+            self._reset_motion()
+            return None
+        self._limited_cmd = limited
         self._limited_t = now
         return self._limited_cmd.copy()
 
@@ -451,7 +510,8 @@ class RobotNode(Node):
         self._homing = True
         try:
             reached = interpolate_joints(
-                self._robot, target, self._home_duration_s, should_stop=lambda: self._home_abort
+                self._robot, target, self._home_duration_s, should_stop=lambda: self._home_abort,
+                max_joint_speed=self._max_joint_speed,
             )
             print(f"[{self.name}] {'Home pose reached' if reached else 'Homing cut short by shutdown'}")
         finally:
@@ -463,7 +523,8 @@ class RobotNode(Node):
         if self._shutdown_joint_pos is not None and self._robot is not None:
             print(f"[{self.name}] Parking at shutdown pose over {self._shutdown_duration_s:.1f}s")
             try:
-                interpolate_joints(self._robot, self._shutdown_joint_pos, self._shutdown_duration_s)
+                interpolate_joints(self._robot, self._shutdown_joint_pos, self._shutdown_duration_s,
+                                   max_joint_speed=self._max_joint_speed)
                 print(f"[{self.name}] Shutdown pose reached")
             except Exception as exc:
                 print(f"[{self.name}] Failed to park at shutdown pose: {exc}")
@@ -493,6 +554,7 @@ class RobotNode(Node):
             "ramp_duration_s",
             "resume_gap_s",
             "max_joint_speed",
+            "command_timeout_s",
             "debug_trace",
         ):
             if key in params:
