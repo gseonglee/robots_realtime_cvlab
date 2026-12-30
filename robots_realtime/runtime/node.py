@@ -13,6 +13,7 @@ handles START_RECORDING / STOP_RECORDING while node.run() is executing.
 
 from __future__ import annotations
 
+import logging
 import multiprocessing as mp
 import os
 import sys
@@ -28,6 +29,8 @@ from robots_realtime.runtime.perf import PerfStats
 from robots_realtime.runtime.transport.message_bus import DEFAULT_PUB_PORT, DEFAULT_SUB_PORT
 from robots_realtime.runtime.transport.publisher import Publisher
 from robots_realtime.runtime.transport.subscriber import Subscriber
+
+logger = logging.getLogger(__name__)
 
 
 # ── NodeRole ──────────────────────────────────────────────────────────────────
@@ -63,6 +66,11 @@ class Node(ABC):
     poll_freq: float | None = None
     publish_freq: float | None = None
     subscriber_driven: bool = False
+    # Seconds ProcessHost waits for a clean exit before SIGKILL. Hardware nodes
+    # want this short so a wedged driver can't hang shutdown; nodes that must
+    # flush expensive work in cleanup() (e.g. LeRobotRecorderNode encoding an
+    # episode's video) raise it, or that work is killed half-written.
+    stop_timeout: float = 3.0
 
     _step_count: int = 0
     _step_hz: float = 0.0
@@ -380,26 +388,26 @@ def _host_worker(
                 save_dir = msg[len(b"START_RECORDING:"):].decode()
                 try:
                     node.start_recording(save_dir)
-                except Exception as e:
-                    pass  # best-effort; don't crash the control loop
+                except Exception:
+                    logging.exception(f"[{node.name}] start_recording failed")
                 ctrl.send(_CTRL_OK)
             elif msg == b"STOP_RECORDING":
                 try:
                     node.stop_recording()
                 except Exception:
-                    pass
+                    logging.exception(f"[{node.name}] stop_recording failed")
                 ctrl.send(_CTRL_OK)
             elif msg == b"PAUSE":
                 try:
                     node.pause()
                 except Exception:
-                    pass
+                    logging.exception(f"[{node.name}] pause failed")
                 ctrl.send(_CTRL_OK)
             elif msg == b"RESUME":
                 try:
                     node.resume()
                 except Exception:
-                    pass
+                    logging.exception(f"[{node.name}] resume failed")
                 ctrl.send(_CTRL_OK)
             else:
                 # Unknown command — send OK to unblock the requester
@@ -439,6 +447,11 @@ class ProcessHost:
         self._proc: mp.Process | None = None
         self._ctx = zmq.Context.instance()
         self._ctrl: zmq.Socket | None = None
+        # A REQ socket must alternate send/recv strictly, and the session drives
+        # hosts from several threads at once (TUI keys, the record topic, the
+        # episode timer). Two interleaved requests would desync it, so every
+        # exchange holds this lock.
+        self._ctrl_lock = threading.Lock()
 
     def start(self, timeout: float = 10.0, log_path: Path | None = None) -> None:
         """Spawn subprocess and wait until its control socket is bound."""
@@ -457,45 +470,73 @@ class ProcessHost:
 
     def send_start(self) -> None:
         """Tell the node subprocess to begin its loop."""
-        assert self._ctrl is not None
-        self._ctrl.send(b"START")
-        self._ctrl.recv()
+        self._request(b"START")
+
+    def _request(self, msg: bytes, timeout_ms: int = 2000) -> None:
+        """Send a control message and wait for the reply, bounded by timeout_ms.
+
+        A dead/unresponsive subprocess (e.g. crashed after a hardware fault)
+        would otherwise hang this REQ socket's recv() forever — and these
+        calls run synchronously on the TUI's keyboard-reading thread, so an
+        unbounded hang here freezes all keyboard input session-wide.
+        """
+        with self._ctrl_lock:
+            if self._ctrl is None:
+                raise RuntimeError(f"[{self._node.name}] control socket closed; {msg!r} not sent")
+            self._ctrl.setsockopt(zmq.RCVTIMEO, timeout_ms)
+            self._ctrl.send(msg)
+            try:
+                self._ctrl.recv()
+            except zmq.ZMQError as e:
+                logger.error(f"[{self._node.name}] control request {msg!r} timed out: {e}")
+                # A REQ socket that times out mid-reply is left desynced (it still
+                # expects the matching recv()) — every later send() on it would
+                # raise EFSM. Recreate it so subsequent calls (including the final
+                # stop()) fail cleanly instead of erroring immediately.
+                self._ctrl.close(linger=0)
+                self._ctrl = self._ctx.socket(zmq.REQ)
+                self._ctrl.connect(self._ctrl_addr)
+                raise RuntimeError(f"[{self._node.name}] node did not respond to {msg!r}") from e
 
     def start_recording(self, save_dir: str) -> None:
         """Tell the node subprocess to start recording into save_dir."""
-        assert self._ctrl is not None
-        self._ctrl.send(f"START_RECORDING:{save_dir}".encode())
-        self._ctrl.recv()
+        self._request(f"START_RECORDING:{save_dir}".encode())
 
     def stop_recording(self) -> str:
         """Tell the node subprocess to stop recording.  Returns empty string."""
-        assert self._ctrl is not None
-        self._ctrl.send(b"STOP_RECORDING")
-        self._ctrl.recv()
+        self._request(b"STOP_RECORDING")
         return ""
 
     def pause(self) -> None:
         """Tell the node subprocess to enter its paused state."""
-        assert self._ctrl is not None
-        self._ctrl.send(b"PAUSE")
-        self._ctrl.recv()
+        self._request(b"PAUSE")
 
     def resume(self) -> None:
         """Tell the node subprocess to exit its paused state."""
-        assert self._ctrl is not None
-        self._ctrl.send(b"RESUME")
-        self._ctrl.recv()
+        self._request(b"RESUME")
 
-    def stop(self, timeout: float = 3.0) -> None:
-        if self._ctrl is not None:
-            self._ctrl.setsockopt(zmq.RCVTIMEO, 2000)  # 2 s receive timeout
-            self._ctrl.send(_CTRL_STOP)
-            try:
-                self._ctrl.recv()
-            except zmq.ZMQError:
-                pass  # timeout or error — proceed to kill
-            self._ctrl.close(linger=0)
-            self._ctrl = None
+    @property
+    def is_alive(self) -> bool:
+        """True while the node subprocess is still running."""
+        return self._proc is not None and self._proc.is_alive()
+
+    @property
+    def stop_timeout(self) -> float:
+        return float(getattr(self._node, "stop_timeout", 3.0))
+
+    def stop(self, timeout: float | None = None) -> None:
+        if timeout is None:
+            timeout = self.stop_timeout
+        with self._ctrl_lock:
+            if self._ctrl is not None:
+                self._ctrl.setsockopt(zmq.RCVTIMEO, 2000)  # 2 s receive timeout
+                self._ctrl.send(_CTRL_STOP)
+                try:
+                    self._ctrl.recv()
+                except zmq.ZMQError:
+                    pass  # timeout or error — proceed to kill
+                self._ctrl.close(linger=0)
+                self._ctrl = None
         if self._proc is not None and self._proc.is_alive():
             self._proc.join(timeout=timeout)
             if self._proc.is_alive():

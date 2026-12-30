@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import signal
 import threading
 import time
@@ -28,6 +29,8 @@ from robots_realtime.runtime.node import Node, ProcessHost
 from robots_realtime.runtime.transport.message_bus import MessageBus, DEFAULT_SUB_PORT
 from robots_realtime.runtime.transport.serialization import unpack
 
+
+logger = logging.getLogger(__name__)
 
 _HZ_WINDOW = 30
 
@@ -184,8 +187,14 @@ class Session:
                 except Exception:
                     pass
 
-        for host in self._hosts:
-            host.send_start()
+        try:
+            for host in self._hosts:
+                host.send_start()
+        except Exception:
+            # Park and stop the nodes that did start, rather than dying with
+            # the arms already moving.
+            self.stop()
+            raise
 
         self._setup_signal_handlers()
         self._monitor_thread = threading.Thread(
@@ -211,8 +220,13 @@ class Session:
         ]
         for t in threads:
             t.start()
+        # Wait at least as long as the slowest node is allowed to take. These
+        # threads are daemons, so cutting the join short lets the interpreter
+        # exit and SIGKILL a node still flushing its output — which is exactly
+        # how a recorded episode gets lost at the last step.
+        grace = max((h.stop_timeout for h in self._hosts), default=3.0) + 5.0
         for t in threads:
-            t.join(timeout=8.0)
+            t.join(timeout=grace)
         self._bus.stop()
 
     def wait(self) -> None:
@@ -251,7 +265,7 @@ class Session:
             try:
                 host.start_recording(save_dir)
             except Exception:
-                pass
+                logger.exception(f"[{host.node_name}] start_recording failed")
 
         if self._episode_timeout is not None:
             self._episode_timeout_timer = threading.Timer(
@@ -282,7 +296,7 @@ class Session:
             try:
                 host.stop_recording()
             except Exception:
-                pass
+                logger.exception(f"[{host.node_name}] stop_recording failed")
 
         if not save and episode_dir is not None:
             import shutil
@@ -314,7 +328,7 @@ class Session:
             try:
                 host.pause()
             except Exception:
-                pass
+                logger.exception(f"[{host.node_name}] pause failed")
 
     def resume(self) -> None:
         if not getattr(self, "_is_paused", False):
@@ -324,7 +338,7 @@ class Session:
             try:
                 host.resume()
             except Exception:
-                pass
+                logger.exception(f"[{host.node_name}] resume failed")
         # Optional: prime recording when the operator unpauses. Lets a policy
         # eval config capture every rollout from the instant of handoff.
         if self._record_on_unpause and not self._is_recording:
@@ -396,8 +410,26 @@ class Session:
         sock.setsockopt(zmq.SUBSCRIBE, b"")
 
         node_names = set(self._status)
+        next_liveness = 0.0
 
         while not self._stop_event.is_set():
+            # Refresh real process liveness. Without this NodeStatus.alive keeps
+            # its constructor default of True forever, so the TUI reports every
+            # node as "live" even after its subprocess has died — which hides
+            # exactly the failure an operator most needs to see.
+            now_mono = time.perf_counter()
+            if now_mono >= next_liveness:
+                next_liveness = now_mono + 0.5
+                for host in self._hosts:
+                    try:
+                        alive = host.is_alive
+                    except Exception:
+                        continue
+                    for name in host.node_names:
+                        st = self._status.get(name)
+                        if st is not None:
+                            st.alive = alive
+
             while sock.poll(0):
                 try:
                     parts = sock.recv_multipart(zmq.NOBLOCK)
