@@ -58,6 +58,10 @@ class AgentNode(Node):
         normalize_gripper: If True, map the last element of pos from raw degrees to [0,1].
         gripper_open_deg:  Raw degrees corresponding to gripper fully open (1.0).
         gripper_closed_deg: Raw degrees corresponding to gripper fully closed (0.0).
+        obs_timeout_s:   Maximum allowed age (seconds) of any subscribed state or image
+                         topic. None disables freshness gating. When any topic goes
+                         stale, AgentNode resets the agent and stops publishing commands
+                         so RobotNode's command_timeout_s watchdog can hold safely.
         writer:          Optional Writer injected at construction for recording.
     """
 
@@ -82,6 +86,7 @@ class AgentNode(Node):
         normalize_gripper: bool = False,
         gripper_open_deg: float = 85.0,
         gripper_closed_deg: float = 5.0,
+        obs_timeout_s: float | None = None,
         writer=None,
         **kwargs,
     ) -> None:
@@ -108,6 +113,9 @@ class AgentNode(Node):
 
         super().__init__(name=name, writer=writer, **kwargs)
 
+        if obs_timeout_s is not None and (not np.isfinite(obs_timeout_s) or obs_timeout_s <= 0):
+            raise ValueError("obs_timeout_s must be finite and positive")
+
         self._agent = agent
         self._agent_class = agent_class
         self._agent_kwargs = agent_kwargs or {}
@@ -115,6 +123,9 @@ class AgentNode(Node):
         self._normalize_gripper = normalize_gripper
         self._gripper_open_deg = gripper_open_deg
         self._gripper_closed_deg = gripper_closed_deg
+        self._obs_timeout_s = obs_timeout_s
+        self._obs_stale = False
+        self._last_stale_log_ts = 0.0
 
     # ------------------------------------------------------------------
 
@@ -139,20 +150,44 @@ class AgentNode(Node):
         return getattr(mod, cls_name)(**self._agent_kwargs)
 
     def step(self) -> None:
-        obs: dict = {"timestamp": time.time()}
-        for obs_key, topic in self._state_topics.items():
-            data = self.get_latest(topic)
-            if data is not None:
-                obs[obs_key] = data
-        for obs_key, topic in self._image_topics.items():
-            data = self.get_latest(topic)
-            if data is not None:
-                obs[obs_key] = data
-
         # Polled rather than forwarded from pause()/resume(): the session can
         # pause before setup() has built the agent.
         if hasattr(self._agent, "set_paused"):
             self._agent.set_paused(self._paused)
+
+        now = time.time()
+        obs: dict = {"timestamp": now}
+        stale_topics: list[tuple[str, float]] = []
+        for mapping in (self._state_topics, self._image_topics):
+            for obs_key, topic in mapping.items():
+                if self._obs_timeout_s is not None:
+                    assert self._subscriber is not None, "step() called before run()"
+                    env = self._subscriber.get_latest(topic)
+                    if env is None:
+                        continue
+                    ts = env.get("ts")
+                    if not isinstance(ts, (int, float)) or not np.isfinite(ts) or (now - ts) > self._obs_timeout_s:
+                        age = float("inf") if not isinstance(ts, (int, float)) or not np.isfinite(ts) else now - ts
+                        stale_topics.append((topic, age))
+                        continue
+                    data = env.get("data")
+                else:
+                    data = self.get_latest(topic)
+                if data is not None:
+                    obs[obs_key] = data
+
+        if stale_topics:
+            if not self._obs_stale:
+                self._obs_stale = True
+                if hasattr(self._agent, "reset"):
+                    self._agent.reset()
+            mono = time.monotonic()
+            if mono - self._last_stale_log_ts >= 2.0:
+                detail = ", ".join(f"{t} ({age:.2f}s)" for t, age in stale_topics)
+                print(f"[{self.name}] stale observation ({detail}), holding commands", flush=True)
+                self._last_stale_log_ts = mono
+            return
+        self._obs_stale = False
 
         _t_act = time.perf_counter()
         action = self._agent.act(obs)
@@ -297,4 +332,5 @@ class AgentNode(Node):
             "normalize_gripper": params.get("normalize_gripper", False),
             "gripper_open_deg": params.get("gripper_open_deg", 85.0),
             "gripper_closed_deg": params.get("gripper_closed_deg", 5.0),
+            "obs_timeout_s": params.get("obs_timeout_s"),
         }

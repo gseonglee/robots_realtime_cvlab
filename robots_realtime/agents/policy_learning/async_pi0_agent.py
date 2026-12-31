@@ -239,6 +239,10 @@ class AsyncDiffusionAgent(PolicyAgent):
         # omits it (the server then uses its own default, if it has one).
         prompt: str | None = None,
         inference_timeout_s: float | None = None,
+        # Number of consecutive observations to stack along axis 0 for policies
+        # trained with temporal observation history (e.g. Diffusion Policy with
+        # n_obs_steps=2). 1 keeps the single-frame request schema unchanged.
+        obs_history_steps: int = 1,
     ) -> None:
         # Validate config first — user-error (bad mode) should surface before
         # env-error (missing openpi_client).
@@ -268,6 +272,9 @@ class AsyncDiffusionAgent(PolicyAgent):
             raise ValueError("rtc_consumer_rate_hz must be finite and positive")
         if rtc_trigger_remaining < 0:
             raise ValueError(f"rtc_trigger_remaining must be >= 0; got {rtc_trigger_remaining}")
+        if int(obs_history_steps) < 1:
+            raise ValueError(f"obs_history_steps must be >= 1; got {obs_history_steps}")
+        self._obs_history_steps = int(obs_history_steps)
 
         # Lazy import — openpi_client is an optional dep; keeps this module
         # importable for module registry / tests without the client installed.
@@ -339,6 +346,8 @@ class AsyncDiffusionAgent(PolicyAgent):
         self.last_actions: np.ndarray | None = None
         self.obs_lock = threading.Lock()
         self._obs: Dict[str, Any] | None = None
+        self._obs_epoch: int = 0
+        self._obs_history: Deque[Dict[str, Any]] = deque(maxlen=self._obs_history_steps)
         self.action_counter = 0
         self._stop = threading.Event()
         # Session pause, reported by AgentNode through set_paused(). Guarded by
@@ -414,6 +423,7 @@ class AsyncDiffusionAgent(PolicyAgent):
             "rtc_max_guidance_weight": self._rtc_max_guidance_weight,
             "image_preprocess": self._image_preprocess,
             "prompt": self._prompt,
+            "obs_history_steps": self._obs_history_steps,
             "temporal_ensemble_k": self._te_k,
             **self._websocket_client_policy.get_server_metadata(),
         }
@@ -485,7 +495,19 @@ class AsyncDiffusionAgent(PolicyAgent):
             images[k] = np.transpose(img, (2, 0, 1))
         self._last_display_images = display_images
 
-        model_input = {"state": state, **images}
+        frame = {"state": state, **images}
+        if self._obs_history_steps == 1:
+            model_input: Dict[str, Any] = frame
+        else:
+            with self.obs_lock:
+                self._obs_history.append(frame)
+                frames = list(self._obs_history)
+            if len(frames) < self._obs_history_steps:
+                frames = [frames[0]] * (self._obs_history_steps - len(frames)) + frames
+            model_input = {
+                k: np.stack([f[k] for f in frames], axis=0)
+                for k in frame
+            }
         if self._prompt is not None:
             model_input["prompt"] = self._prompt
         return model_input
@@ -678,7 +700,9 @@ class AsyncDiffusionAgent(PolicyAgent):
     def _action_loop(self) -> None:
         while not self._stop.is_set():
             # Wait for the first observation to arrive from the consumer thread.
-            if self._obs is None:
+            with self.obs_lock:
+                has_obs = self._obs is not None
+            if not has_obs:
                 time.sleep(0.01)
                 continue
 
@@ -709,7 +733,10 @@ class AsyncDiffusionAgent(PolicyAgent):
                     return
 
             with self.obs_lock:
+                if self._obs is None:
+                    continue
                 current_obs = dict(self._obs)   # shallow copy so we can add RTC fields
+                obs_epoch = self._obs_epoch
             with self.action_lock:
                 epoch = self._epoch
                 planned_paused = self._paused
@@ -778,6 +805,10 @@ class AsyncDiffusionAgent(PolicyAgent):
                 self._record_delay(infer_dt_s, with_prefix="action_prefix" in current_obs)
 
             if planned_paused:
+                with self.obs_lock:
+                    obs_stale = obs_epoch != self._obs_epoch
+                if obs_stale:
+                    continue
                 with self.action_lock:
                     if epoch == self._epoch:
                         # Nothing of the previous plan was executed: no time to
@@ -790,6 +821,10 @@ class AsyncDiffusionAgent(PolicyAgent):
                     time.sleep(0.005)
                 continue
 
+            with self.obs_lock:
+                obs_stale = obs_epoch != self._obs_epoch
+            if obs_stale:
+                continue
             with self.action_lock:
                 if epoch != self._epoch:
                     continue
@@ -904,9 +939,9 @@ class AsyncDiffusionAgent(PolicyAgent):
                 self._empty_polls += 1
                 if self._empty_polls == 1:
                     print(f"[AsyncDiffusionAgent] inference lag — buffer exhausted ({self.action_counter} actions)")
-                # Do not refresh the robot watchdog with an old RTC target.
-                # Other async policies retain their previous hold-last behavior.
-                return None if self._rtc_enabled else self.last_actions[-1]
+                # Never refresh the robot watchdog with an exhausted action in any
+                # async mode; returning None lets RobotNode's command_timeout_s hold safely.
+                return None
             action = self.last_actions[self.action_counter]
             self.action_counter += 1
             self._last_emitted = action
@@ -940,6 +975,11 @@ class AsyncDiffusionAgent(PolicyAgent):
                 # inference still in flight: it knows nothing of that plan, and
                 # switching to it would be the jump that RTC is there to avoid.
                 self._epoch += 1
+        if paused:
+            with self.obs_lock:
+                self._obs = None
+                self._obs_history.clear()
+                self._obs_epoch += 1
         if paused and self._broker is not None:
             self._broker.reset()
 
@@ -957,9 +997,12 @@ class AsyncDiffusionAgent(PolicyAgent):
         self._preview_t = None
 
     def reset(self) -> None:
-        # Drop buffered actions so the next chunk is freshly produced, including one
-        # that is being inferred right now. Retain the background thread — it will
-        # infer again as soon as a new obs lands.
+        # Drop both the cached observation and buffered actions so the background
+        # thread cannot re-infer from a pre-reset state or commit an in-flight chunk.
+        with self.obs_lock:
+            self._obs = None
+            self._obs_history.clear()
+            self._obs_epoch += 1
         with self.action_lock:
             self._epoch += 1
             self._clear_plan()
